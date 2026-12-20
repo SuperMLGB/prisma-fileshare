@@ -4,6 +4,7 @@
 import { SQL } from "bun";
 import service from "./service.ts";
 import { PREVIEW_LIBS, PREVIEW_CSS, PREVIEW_JS, previewKind, mimeFor, needsSandbox } from "./preview.ts";
+import { ALLOW_PRIVATE_FETCH, RemoteError, assertUrlAllowed, startFetchJob } from "./remote.ts";
 
 const { db, store } = service.load();
 const sql = new SQL({ url: db.url, max: 1, idleTimeout: 10, prepare: false });
@@ -15,6 +16,8 @@ const s3 = new Bun.S3Client({
 });
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 单个文件上限 1GB（流式传输，不占内存）
+const MAX_ACTIVE_FETCHES = 3; // 同时最多转存 3 个链接，避免免费档额度被跑干
+let activeFetches = 0;
 
 await sql`
   CREATE TABLE IF NOT EXISTS file_meta (
@@ -197,6 +200,23 @@ async function renderHome(url?: URL): Promise<Response> {
   #progress .pname { color: var(--cyan); margin-bottom: 8px; word-break: break-all; }
   #pfill-wrap { height: 10px; background: #0d1a24; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
   #pfill { height: 100%; width: 0%; background: repeating-linear-gradient(45deg, var(--green) 0 10px, #00cc7d 10px 20px); transition: width .2s; }
+  .urlrow { padding: 12px 14px; margin-bottom: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; font-size: 12.5px; color: var(--dim); }
+  .urlrow-label { margin-bottom: 8px; }
+  .urlrow-form { display: flex; gap: 8px; flex-wrap: wrap; }
+  .urlrow-form input { background: #04070b; border: 1px solid var(--line); border-radius: 6px; color: var(--text); padding: 8px 10px; font: inherit; outline: none; min-width: 0; }
+  .urlrow-form input:focus { border-color: var(--green); }
+  #url-input { flex: 1 1 300px; }
+  #url-name { flex: 0 1 170px; }
+  .urlrow-form .btn { padding: 8px 14px; }
+  .urlrow-form .btn:disabled { opacity: .5; cursor: wait; }
+  .urlrow-hint { color: #3f5a6b; font-size: 11.5px; margin-top: 8px; }
+  #fprogress { display: none; border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin-bottom: 18px; background: rgba(0,212,255,.04); font-size: 13px; }
+  #fprogress .pname { color: var(--cyan); margin-bottom: 8px; word-break: break-all; }
+  .fhead { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .fhead .pname { flex: 1; margin-bottom: 0; }
+  #url-cancel { padding: 3px 10px; font-size: 12px; flex-shrink: 0; }
+  #fpfill-wrap { height: 10px; background: #0d1a24; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
+  #fpfill { height: 100%; width: 0%; background: repeating-linear-gradient(45deg, var(--green) 0 10px, #00cc7d 10px 20px); transition: width .2s; }
   .list-title { font-size: 13px; color: var(--cyan); letter-spacing: 1px; margin: 4px 2px 12px; }
   .list-title::before { content: "> "; color: var(--green); }
   .card { display: flex; align-items: center; gap: 14px; background: var(--panel2); border: 1px solid var(--line); border-left: 3px solid var(--green); border-radius: 8px; padding: 13px 16px; margin-bottom: 10px; transition: border-color .15s, box-shadow .15s; }
@@ -280,6 +300,20 @@ async function renderHome(url?: URL): Promise<Response> {
         <div class="big">[+] 把文件拖到这里，或点击选择文件</div>
         <div class="small">支持任意类型 · 单个文件上限 1GB（建议 100MB 以内，传得更快更稳）· 上传后自动生成分享链接</div>
         <input id="file" type="file" style="display:none">
+      </div>
+
+      <div class="urlrow">
+        <div class="urlrow-label">[LINK] 链接转存 — 粘贴下载链接，服务器替你下载并存入网盘</div>
+        <div class="urlrow-form">
+          <input id="url-input" type="url" placeholder="https://example.com/file.zip" autocomplete="off" spellcheck="false">
+          <input id="url-name" type="text" placeholder="文件名（可选）" autocomplete="off">
+          <button id="url-btn" class="btn primary" type="button" onclick="fetchUrl()">转存到网盘</button>
+        </div>
+        <div class="urlrow-hint">// 支持 http/https 直链 · 文件名留空则自动识别 · 单个文件上限 1GB</div>
+      </div>
+      <div id="fprogress">
+        <div class="fhead"><div class="pname" id="fpname"></div><button id="url-cancel" class="btn" type="button" onclick="cancelFetchUrl()">取消</button></div>
+        <div id="fpfill-wrap"><div id="fpfill"></div></div>
       </div>
 
       <div class="pwrow">
@@ -404,6 +438,93 @@ async function renderHome(url?: URL): Promise<Response> {
   function copyDirectLink(id) {
     const url = location.origin + '/f/' + id + '?dl=1';
     navigator.clipboard.writeText(url).then(() => showToast('[OK] 直链已复制，点开直接下载'));
+  }
+  function fmtSize(n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+    return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  }
+  const urlInput = document.getElementById('url-input');
+  const urlName = document.getElementById('url-name');
+  const urlBtn = document.getElementById('url-btn');
+  const fprogress = document.getElementById('fprogress');
+  const fpname = document.getElementById('fpname');
+  const fpfill = document.getElementById('fpfill');
+  let urlAbort = null;
+  function cancelFetchUrl() {
+    if (urlAbort) urlAbort.abort();
+  }
+  urlInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') fetchUrl(); });
+  urlName.addEventListener('keydown', (e) => { if (e.key === 'Enter') fetchUrl(); });
+  async function fetchUrl() {
+    if (urlBtn.disabled) return;
+    const link = urlInput.value.trim();
+    if (!link) { showToast('[ERROR] 先粘贴一个下载链接'); urlInput.focus(); return; }
+    if (!/^https?:\/\//i.test(link)) { showToast('[ERROR] 链接要以 http:// 或 https:// 开头'); return; }
+    const customName = urlName.value.trim();
+    urlBtn.disabled = true;
+    fprogress.style.display = 'block';
+    fpfill.style.width = '0%';
+    fpname.textContent = '> 正在连接 ' + link + ' …';
+    const ac = new AbortController();
+    urlAbort = ac;
+    let curName = '';
+    let finished = false;
+    let reader = null;
+    try {
+      const r = await fetch('/fetch-url', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: link, name: customName }), signal: ac.signal });
+      if (!r.ok || !r.body) {
+        let msg = '转存失败';
+        try { msg = (await r.json()).error || msg; } catch {}
+        throw new Error(msg);
+      }
+      reader = r.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          if (!line) continue;
+          let ev;
+          try { ev = JSON.parse(line); } catch { continue; }
+          if (ev.type === 'start') {
+            curName = ev.name || '';
+            fpname.textContent = '> 正在下载 ' + curName + (ev.total > 0 ? '（' + fmtSize(ev.total) + '）' : '') + ' …';
+          } else if (ev.type === 'progress') {
+            if (ev.total > 0) {
+              const pct = Math.min(100, Math.round(ev.loaded / ev.total * 100));
+              fpfill.style.width = pct + '%';
+              fpname.textContent = '> 正在下载 ' + curName + ' … ' + fmtSize(ev.loaded) + ' / ' + fmtSize(ev.total) + '（' + pct + '%）';
+            } else {
+              fpname.textContent = '> 正在下载 ' + curName + ' … 已接收 ' + fmtSize(ev.loaded);
+            }
+          } else if (ev.type === 'done') {
+            finished = true;
+            urlAbort = null;
+            fpfill.style.width = '100%';
+            fpname.textContent = '> 转存完成 ' + ev.name + '（' + fmtSize(ev.size) + '），正在刷新列表…';
+            showToast('[OK] 转存成功：' + ev.name);
+            setTimeout(() => location.reload(), 600);
+          } else if (ev.type === 'error') {
+            throw new Error(ev.error || '转存失败');
+          }
+        }
+      }
+      if (!finished) throw new Error('连接中断，转存没完成');
+    } catch (e) {
+      fprogress.style.display = 'none';
+      urlBtn.disabled = false;
+      urlAbort = null;
+      if (reader) { try { reader.cancel(); } catch {} }
+      if (e && e.name === 'AbortError') showToast('[OK] 已取消转存');
+      else showToast('[ERROR] ' + (e && e.message ? e.message : '转存失败'));
+    }
   }
   function togglePw(id) {
     const el = document.getElementById('pw-' + id);
@@ -531,6 +652,53 @@ async function handleComplete(req: Request): Promise<Response> {
   const size = obj.size > 0 ? obj.size : Number(body.size ?? 0);
   await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${mimeFor(name, body.type || "")}, ${size})`;
   return Response.json({ id, url: `/f/${id}` });
+}
+
+// 链接转存：服务器把远程链接的文件流式下载进桶存储。进度用 NDJSON 实时推给浏览器，
+// 响应头立刻返回（不卡平台「60 秒内必须开始返回」的限制）；完成后登记到数据库，
+// 中途失败或被取消就把桶里的半截文件删掉。
+async function handleFetchUrl(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { url?: string; name?: string };
+  const rawUrl = (body.url ?? "").trim();
+  if (!rawUrl) return Response.json({ error: "先粘贴一个下载链接" }, { status: 400 });
+  try {
+    await assertUrlAllowed(rawUrl, ALLOW_PRIVATE_FETCH);
+  } catch (e) {
+    return Response.json({ error: e instanceof RemoteError ? e.message : "链接不对" }, { status: 400 });
+  }
+  if (activeFetches >= MAX_ACTIVE_FETCHES) return Response.json({ error: "同时转存的任务太多，等前面的完成再试" }, { status: 429 });
+  const customName = (body.name ?? "").trim();
+  const id = newId();
+  const putUrl = s3.presign(id, { method: "PUT", expiresIn: 3600 });
+  activeFetches++;
+  let stream: ReadableStream<Uint8Array>;
+  try {
+    stream = startFetchJob({
+      url: rawUrl,
+      name: customName,
+      id,
+      putUrl,
+      maxSize: MAX_FILE_SIZE,
+      allowPrivate: ALLOW_PRIVATE_FETCH,
+      exists: () => s3.file(id).exists(),
+      save: async (f) => {
+        await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${f.id}, ${f.name}, ${f.mime}, ${f.size})`;
+      },
+      remove: () => s3.delete(id),
+      onDone: () => { activeFetches--; },
+      onLog: (err) => console.error("fetch-url failed:", err),
+    });
+  } catch (e) {
+    activeFetches--;
+    throw e;
+  }
+  return new Response(stream, {
+    headers: {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "cache-control": "no-store",
+      "x-accel-buffering": "no",
+    },
+  });
 }
 
 // 网站登录页：设了登录密码后，没登录的人打开首页先看到这个
@@ -844,6 +1012,7 @@ Bun.serve({
       if (req.method === "POST" && url.pathname === "/upload") return isAuthed(req) ? await handleUpload(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname === "/upload-url") return isAuthed(req) ? await handleUploadUrl(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname === "/complete") return isAuthed(req) ? await handleComplete(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "POST" && url.pathname === "/fetch-url") return isAuthed(req) ? await handleFetchUrl(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname.startsWith("/set-file-password/")) return await handleSetFilePassword(url.pathname.slice(19), req);
       if (req.method === "POST" && url.pathname.startsWith("/unlock/")) return await handleUnlock(url.pathname.slice(8), req);
       if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, false);
