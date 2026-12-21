@@ -7,7 +7,6 @@ import { PREVIEW_LIBS, PREVIEW_CSS, PREVIEW_JS, previewKind, mimeFor, needsSandb
 import { ALLOW_PRIVATE_FETCH, RemoteError, assertUrlAllowed, startFetchJob } from "./remote.ts";
 
 const { db, store } = service.load();
-const sql = new SQL({ url: db.url, max: 1, idleTimeout: 10, prepare: false });
 const s3 = new Bun.S3Client({
   endpoint: store.url,
   bucket: store.bucket,
@@ -19,17 +18,72 @@ const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 单个文件上限 1GB（流式传�
 const MAX_ACTIVE_FETCHES = 3; // 同时最多转存 3 个链接，避免免费档额度被跑干
 let activeFetches = 0;
 
-await sql`
-  CREATE TABLE IF NOT EXISTS file_meta (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    mime TEXT NOT NULL DEFAULT 'application/octet-stream',
-    size BIGINT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-  )
-`;
-// 分享密码：每个文件单独设，在文件卡片上改；存明文方便点小眼睛查看（旧版存的哈希也认）
-await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS password TEXT`;
+// 数据库连接：Prisma Compute 免费档空闲时会把实例休眠（内存快照），恢复后休眠前的数据库连接
+// 可能已经失效，直接查会一直等不到回应，超过平台 60 秒就变成 504 Gateway Timeout。
+// 所以这里：连接用完尽快关（idleTimeout 短，休眠时尽量不留连接）、建连有超时、
+// 查询加超时、超时/出错就丢掉旧连接换新的再试一次，全部失败则返回友好提示页而不是干等。
+const DB_TIMEOUTS = (process.env.FS_DB_TIMEOUTS ?? "8000,25000").split(",").map(Number).filter((n) => n > 0); // 第一次最多等 8 秒，换新连接后第二次最多等 25 秒（合计 < 平台 60 秒上限）；环境变量仅供测试缩短
+function createSql() {
+  return new SQL({ url: db.url, max: 1, idleTimeout: 2, connectionTimeout: 8, maxLifetime: 120, prepare: false });
+}
+let sql = createSql();
+
+class DbUnavailableError extends Error {}
+
+async function resetSql() {
+  const old = sql;
+  sql = createSql();
+  try {
+    await old.close({ timeout: 1 });
+  } catch {}
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new DbUnavailableError("数据库响应超时")), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+// 所有数据库操作都走这里：单次超时/出错就丢掉旧连接，换一条新连接再试一次
+async function dbQuery<T>(fn: (conn: SQL) => Promise<T>): Promise<T> {
+  let lastErr: unknown;
+  for (let i = 0; i < DB_TIMEOUTS.length; i++) {
+    const conn = sql;
+    try {
+      return await withTimeout(Promise.resolve().then(() => fn(conn)), DB_TIMEOUTS[i]!);
+    } catch (e) {
+      lastErr = e;
+      console.error(`数据库查询失败（第 ${i + 1} 次尝试）：`, e);
+      if (i < DB_TIMEOUTS.length - 1) await resetSql();
+    }
+  }
+  throw lastErr instanceof DbUnavailableError ? lastErr : new DbUnavailableError("数据库暂时不可用");
+}
+
+// 数据库连接在休眠/唤醒时可能冒出意外错误：只记日志，别让进程崩掉（崩了就是 502 循环）
+process.on("uncaughtException", (err) => console.error("uncaughtException", err));
+process.on("unhandledRejection", (err) => console.error("unhandledRejection", err));
+
+async function initDb() {
+  await dbQuery((conn) => conn`
+    CREATE TABLE IF NOT EXISTS file_meta (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+      size BIGINT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
+  // 分享密码：每个文件单独设，在文件卡片上改；存明文方便点小眼睛查看（旧版存的哈希也认）
+  await dbQuery((conn) => conn`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS password TEXT`);
+  // 网站登录密码（可选）：存在数据库里，在首页就能设置/修改，不用改代码。
+  // 设置后只有输对密码的人能打开首页、上传、删除；分享链接照常给别人打开，不受影响。
+  await dbQuery((conn) => conn`CREATE TABLE IF NOT EXISTS site_config (key TEXT PRIMARY KEY, value TEXT)`);
+}
 
 function hashPassword(pw: string): string {
   return new Bun.CryptoHasher("sha256").update(pw).digest("hex");
@@ -39,19 +93,26 @@ function unlockToken(id: string, pwHash: string): string {
   return new Bun.CryptoHasher("sha256").update(`${id}:${pwHash}`).digest("hex");
 }
 
-// 网站登录密码（可选）：存在数据库里，在首页就能设置/修改，不用改代码。
-// 设置后只有输对密码的人能打开首页、上传、删除；分享链接照常给别人打开，不受影响。
-await sql`CREATE TABLE IF NOT EXISTS site_config (key TEXT PRIMARY KEY, value TEXT)`;
 let adminPwHash: string | null = null;
+let adminPwLoaded = false;
 async function loadAdminPw() {
-  const rows = (await sql`SELECT value FROM site_config WHERE key = 'admin_password'`) as { value: string }[];
+  const rows = (await dbQuery((conn) => conn`SELECT value FROM site_config WHERE key = 'admin_password'`)) as { value: string }[];
   adminPwHash = rows.length ? rows[0]!.value : null;
+  adminPwLoaded = true;
 }
-await loadAdminPw();
+try {
+  await initDb();
+  await loadAdminPw();
+} catch (e) {
+  // 启动时数据库可能还没就绪：不退出，后面请求进来会再补读登录密码，查询也会自动重连重试
+  console.error("启动时初始化数据库失败，稍后请求会自动重试：", e);
+}
+
 function adminToken(): string {
   return new Bun.CryptoHasher("sha256").update(`admin:${adminPwHash}`).digest("hex");
 }
-function isAuthed(req: Request): boolean {
+async function isAuthed(req: Request): Promise<boolean> {
+  if (!adminPwLoaded) await loadAdminPw(); // 数据库暂时不可用会抛 DbUnavailableError，由外层返回友好提示页
   if (!adminPwHash) return true;
   const cookie = req.headers.get("cookie") ?? "";
   const token = cookie.match(/fs_admin=([a-f0-9]+)/)?.[1];
@@ -94,9 +155,10 @@ function fileKind(name: string): { tag: string; cls: string } {
 type FileRow = { id: string; name: string; mime: string; size: number; created_at: string; password: string | null };
 
 async function listFiles(): Promise<FileRow[]> {
-  return (await sql`
+  const rows = await dbQuery((conn) => conn`
     SELECT id, name, mime, size, created_at, password FROM file_meta ORDER BY created_at DESC
-  `) as FileRow[];
+  `);
+  return rows as FileRow[];
 }
 
 async function renderHome(url?: URL): Promise<Response> {
@@ -622,10 +684,10 @@ async function handleUpload(req: Request): Promise<Response> {
   if (!(await s3.file(id).exists())) {
     return Response.json({ error: "文件保存失败，请重试" }, { status: 500 });
   }
-  await sql`
+  await dbQuery((conn) => conn`
     INSERT INTO file_meta (id, name, mime, size)
     VALUES (${id}, ${name}, ${mime}, ${size})
-  `;
+  `);
   return Response.json({ id, url: "/f/" + id });
 }
 
@@ -651,7 +713,7 @@ async function handleComplete(req: Request): Promise<Response> {
   const obj = s3.file(id);
   if (!(await obj.exists())) return Response.json({ error: "文件还没传完" }, { status: 400 });
   const size = obj.size > 0 ? obj.size : Number(body.size ?? 0);
-  await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${mimeFor(name, body.type || "")}, ${size})`;
+  await dbQuery((conn) => conn`INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${mimeFor(name, body.type || "")}, ${size})`);
   return Response.json({ id, url: `/f/${id}` });
 }
 
@@ -683,7 +745,7 @@ async function handleFetchUrl(req: Request): Promise<Response> {
       allowPrivate: ALLOW_PRIVATE_FETCH,
       exists: () => s3.file(id).exists(),
       save: async (f) => {
-        await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${f.id}, ${f.name}, ${f.mime}, ${f.size})`;
+        await dbQuery((conn) => conn`INSERT INTO file_meta (id, name, mime, size) VALUES (${f.id}, ${f.name}, ${f.mime}, ${f.size})`);
       },
       remove: () => s3.delete(id),
       onDone: () => { activeFetches--; },
@@ -702,8 +764,44 @@ async function handleFetchUrl(req: Request): Promise<Response> {
   });
 }
 
+// 数据库暂时连不上（多半是实例刚从休眠恢复、旧连接失效正在重连）时的提示页，比干等 60 秒 504 强
+function renderDbUnavailablePage(): Response {
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>请稍后重试 · 文件分享站</title>
+<style>
+  body { margin:0; min-height:100vh; background:#04070b; color:#c8f7e3; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; display:flex; align-items:center; justify-content:center; padding:18px; box-sizing:border-box; }
+  .win { width:min(460px,100%); background:#08131a; border:1px solid #123527; border-radius:10px; overflow:hidden; box-shadow:0 24px 60px rgba(0,0,0,.6); }
+  .bar { display:flex; align-items:center; gap:7px; padding:10px 14px; border-bottom:1px solid #123527; font-size:12px; color:#7fae9c; }
+  .dot { width:11px; height:11px; border-radius:50%; } .r{background:#ff5f57}.y{background:#febc2e}.g{background:#28c840}
+  .body { padding:26px 22px 30px; text-align:center; }
+  .big { color:#00ff9d; font-size:17px; margin-bottom:8px; }
+  .sub { color:#7fae9c; font-size:12.5px; line-height:1.8; margin-bottom:20px; }
+  a.btn { display:inline-block; background:#00ff9d; color:#04140c; text-decoration:none; border-radius:6px; padding:10px 26px; font-weight:700; }
+</style>
+</head>
+<body>
+<div class="win">
+  <div class="bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span>guest@fileshare: ~/share — bash</span></div>
+  <div class="body">
+    <div class="big">[BUSY] 数据库正在唤醒</div>
+    <div class="sub">站点刚从空闲中恢复，数据库连接还没就绪。<br>稍等几秒，点下面按钮重试一下就好。</div>
+    <a class="btn" href="/">刷新重试</a>
+  </div>
+</div>
+</body>
+</html>`;
+  return new Response(html, {
+    status: 503,
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "retry-after": "3" },
+  });
+}
+
 // 网站登录页：设了登录密码后，没登录的人打开首页先看到这个
-function renderLoginPage(wrong = false): Response {
+function renderLoginPage(wrong = false, busy = false): Response {
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -734,17 +832,24 @@ function renderLoginPage(wrong = false): Response {
       <input type="password" name="password" placeholder="登录密码" autofocus>
       <button type="submit">登录</button>
     </form>
-    <div class="err">${wrong ? "[ERROR] 密码不对，再试一次" : ""}</div>
+    <div class="err">${busy ? "[BUSY] 数据库正在唤醒，请稍等几秒再登录" : wrong ? "[ERROR] 密码不对，再试一次" : ""}</div>
   </div>
 </div>
 </body>
 </html>`;
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+  return new Response(html, { status: busy ? 503 : 200, headers: { "content-type": "text/html; charset=utf-8" } });
 }
 
 async function handleLogin(req: Request): Promise<Response> {
   const form = await req.formData().catch(() => null);
   const pw = String(form?.get("password") ?? "");
+  if (!adminPwLoaded) {
+    try {
+      await loadAdminPw();
+    } catch {
+      return renderLoginPage(false, true);
+    }
+  }
   if (!adminPwHash || hashPassword(pw) !== adminPwHash) return renderLoginPage(true);
   return new Response(null, {
     status: 303,
@@ -754,7 +859,8 @@ async function handleLogin(req: Request): Promise<Response> {
 
 // 设置/修改网站登录密码：没设过就直接设（部署完先自己打开设好）；设过要先输对旧密码；新密码留空 = 取消
 async function handleSetPassword(req: Request): Promise<Response> {
-  if (adminPwHash && !isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
+  if (!adminPwLoaded) await loadAdminPw();
+  if (adminPwHash && !(await isAuthed(req))) return Response.json({ error: "需要先登录" }, { status: 401 });
   const form = await req.formData().catch(() => null);
   const oldPw = String(form?.get("old") ?? "");
   const newPw = String(form?.get("new") ?? "");
@@ -763,14 +869,14 @@ async function handleSetPassword(req: Request): Promise<Response> {
   }
   if (newPw) {
     adminPwHash = hashPassword(newPw);
-    await sql`INSERT INTO site_config (key, value) VALUES ('admin_password', ${adminPwHash}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+    await dbQuery((conn) => conn`INSERT INTO site_config (key, value) VALUES ('admin_password', ${adminPwHash}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`);
     return new Response(null, {
       status: 303,
       headers: { location: "/", "set-cookie": `fs_admin=${adminToken()}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax` },
     });
   }
   adminPwHash = null;
-  await sql`DELETE FROM site_config WHERE key = 'admin_password'`;
+  await dbQuery((conn) => conn`DELETE FROM site_config WHERE key = 'admin_password'`);
   return Response.redirect(new URL("/", req.url), 303);
 }
 
@@ -823,17 +929,17 @@ function renderPasswordPage(id: string, name: string, wrong = false): Response {
 
 // 给某个文件设/改/取消分享密码（在文件卡片上操作；存明文，方便点小眼睛查看，忘了也能找回来）
 async function handleSetFilePassword(id: string, req: Request): Promise<Response> {
-  if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
+  if (!(await isAuthed(req))) return Response.json({ error: "需要先登录" }, { status: 401 });
   const body = (await req.json().catch(() => ({}))) as { password?: string };
   const pw = (body.password ?? "").trim();
-  const rows = (await sql`UPDATE file_meta SET password = ${pw || null} WHERE id = ${id} RETURNING id`) as { id: string }[];
+  const rows = (await dbQuery((conn) => conn`UPDATE file_meta SET password = ${pw || null} WHERE id = ${id} RETURNING id`)) as { id: string }[];
   if (rows.length === 0) return Response.json({ error: "文件不存在" }, { status: 404 });
   return Response.json({ ok: true });
 }
 
 // 输对密码后给浏览器发一张通行证（cookie），之后下载/预览就不再拦
 async function handleUnlock(id: string, req: Request): Promise<Response> {
-  const rows = (await sql`SELECT name, password FROM file_meta WHERE id = ${id}`) as { name: string; password: string | null }[];
+  const rows = (await dbQuery((conn) => conn`SELECT name, password FROM file_meta WHERE id = ${id}`)) as { name: string; password: string | null }[];
   if (rows.length === 0) return new Response("文件不存在", { status: 404 });
   const f = rows[0]!;
   const isJson = (req.headers.get("content-type") ?? "").includes("application/json");
@@ -908,7 +1014,7 @@ function renderSharePage(id: string, f: { name: string; mime: string; size: numb
 }
 
 async function handleDownload(id: string, req: Request, inline: boolean): Promise<Response> {
-  const rows = (await sql`SELECT name, mime, size, created_at, password FROM file_meta WHERE id = ${id}`) as {
+  const rows = (await dbQuery((conn) => conn`SELECT name, mime, size, created_at, password FROM file_meta WHERE id = ${id}`)) as {
     name: string;
     mime: string;
     size: number;
@@ -1009,25 +1115,26 @@ Bun.serve({
       if (req.method === "POST" && url.pathname === "/logout") return handleLogout();
       if (req.method === "POST" && url.pathname === "/set-password") return await handleSetPassword(req);
       // 管理区（首页、上传、删除）要先登录；没设登录密码时 isAuthed 直接放行
-      if (req.method === "GET" && url.pathname === "/") return isAuthed(req) ? await renderHome(url) : renderLoginPage();
-      if (req.method === "POST" && url.pathname === "/upload") return isAuthed(req) ? await handleUpload(req) : Response.json({ error: "需要先登录" }, { status: 401 });
-      if (req.method === "POST" && url.pathname === "/upload-url") return isAuthed(req) ? await handleUploadUrl(req) : Response.json({ error: "需要先登录" }, { status: 401 });
-      if (req.method === "POST" && url.pathname === "/complete") return isAuthed(req) ? await handleComplete(req) : Response.json({ error: "需要先登录" }, { status: 401 });
-      if (req.method === "POST" && url.pathname === "/fetch-url") return isAuthed(req) ? await handleFetchUrl(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "GET" && url.pathname === "/") return (await isAuthed(req)) ? await renderHome(url) : renderLoginPage();
+      if (req.method === "POST" && url.pathname === "/upload") return (await isAuthed(req)) ? await handleUpload(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "POST" && url.pathname === "/upload-url") return (await isAuthed(req)) ? await handleUploadUrl(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "POST" && url.pathname === "/complete") return (await isAuthed(req)) ? await handleComplete(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "POST" && url.pathname === "/fetch-url") return (await isAuthed(req)) ? await handleFetchUrl(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname.startsWith("/set-file-password/")) return await handleSetFilePassword(url.pathname.slice(19), req);
       if (req.method === "POST" && url.pathname.startsWith("/unlock/")) return await handleUnlock(url.pathname.slice(8), req);
       if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, false);
       if (req.method === "GET" && url.pathname.startsWith("/view/")) return await handleDownload(url.pathname.slice(6), req, true);
       if (req.method === "POST" && url.pathname.startsWith("/delete/")) {
-        if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
+        if (!(await isAuthed(req))) return Response.json({ error: "需要先登录" }, { status: 401 });
         const id = url.pathname.slice(8);
-        await sql`DELETE FROM file_meta WHERE id = ${id}`;
+        await dbQuery((conn) => conn`DELETE FROM file_meta WHERE id = ${id}`);
         await s3.delete(id);
         return Response.redirect(new URL("/", req.url), 303);
       }
       return new Response("Not Found", { status: 404 });
     } catch (e) {
       console.error(e);
+      if (e instanceof DbUnavailableError) return renderDbUnavailablePage();
       return new Response("服务器出错了，稍后再试", { status: 500 });
     }
   },

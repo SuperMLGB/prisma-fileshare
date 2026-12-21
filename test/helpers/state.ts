@@ -8,4 +8,8 @@ export const state = {
   dbDeleted: [] as string[],
   bucket: new Map<string, Uint8Array>(),
   bucketDeleted: [] as string[],
+  // 模拟数据库异常：接下来 N 次查询卡死不返回 / 直接抛错；已创建的假 SQL 客户端数
+  hangNextQuery: 0,
+  failNextQuery: 0,
+  sqlClients: 0,
 };

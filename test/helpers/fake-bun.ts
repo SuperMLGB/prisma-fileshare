@@ -2,7 +2,16 @@
 import { state } from "./state.ts";
 
 function fakeSql() {
+  state.sqlClients++;
   const fn: any = async (strings: TemplateStringsArray, ...values: any[]) => {
+    if (state.hangNextQuery > 0) {
+      state.hangNextQuery--;
+      return new Promise(() => {}); // 永不返回：模拟休眠唤醒后失效的旧连接
+    }
+    if (state.failNextQuery > 0) {
+      state.failNextQuery--;
+      throw new Error("ERR_POSTGRES_CONNECTION_CLOSED");
+    }
     const text = strings.join("?").replace(/\s+/g, " ").trim();
     if (text.startsWith("CREATE TABLE") || text.startsWith("ALTER TABLE")) return [];
     if (text.startsWith("SELECT value FROM site_config")) {
@@ -29,6 +38,7 @@ function fakeSql() {
     return [];
   };
   fn.unsafe = async () => [];
+  fn.close = async () => {};
   return fn;
 }
 

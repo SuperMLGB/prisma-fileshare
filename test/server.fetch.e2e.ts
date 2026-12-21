@@ -2,6 +2,7 @@
 // 验证「链接转存」的登录校验、事件流、入库、首页展示、分享直链下载、删除清理、并发限制。
 // 运行方式：bun --preload ./test/helpers/preload.ts ./test/server.fetch.e2e.ts
 process.env.FS_ALLOW_PRIVATE_FETCH = "1"; // 允许转存 127.0.0.1 上的测试文件服务
+process.env.FS_DB_TIMEOUTS = "150,300"; // 缩短数据库重试超时，方便测休眠唤醒场景
 import { state } from "./helpers/state.ts";
 
 const sha = (s: string) => new Bun.CryptoHasher("sha256").update(s).digest("hex");
@@ -326,6 +327,41 @@ await test("同时最多 3 个转存任务，第 4 个返回 429；结束后恢�
   const r5 = await postFetch(remoteBase + "/hello.txt");
   check(r5.status === 200, "计数应恢复，实际 " + r5.status);
   check((await readEvents(r5)).at(-1)!.type === "done", "恢复后应能转存成功");
+});
+
+await test("数据库首次查询抛错（旧连接失效）：自动换新连接重试，首页正常打开", async () => {
+  const clientsBefore = state.sqlClients;
+  state.failNextQuery = 1;
+  const r = await fetch(base() + "/", { headers: authed() });
+  const html = await r.text();
+  check(r.status === 200, "应自动重试成功返回 200，实际 " + r.status);
+  check(html.includes("greeting.txt"), "首页应正常渲染文件列表");
+  check(state.sqlClients > clientsBefore, "应创建了新的数据库连接");
+  check(state.failNextQuery === 0, "模拟的失败应已被消费");
+});
+
+await test("数据库查询卡死（休眠后旧连接不响应）：超时后换新连接重试成功", async () => {
+  state.hangNextQuery = 1;
+  const t0 = Date.now();
+  const r = await fetch(base() + "/", { headers: authed() });
+  const html = await r.text();
+  const cost = Date.now() - t0;
+  check(r.status === 200, "应重试成功返回 200，实际 " + r.status);
+  check(html.includes("greeting.txt"), "首页应正常渲染");
+  check(cost >= 120 && cost < 3000, "应先等满第一次超时再重试，耗时 " + cost + "ms");
+});
+
+await test("数据库一直连不上：返回友好的 503 提示页（不再干等 60 秒变 504）", async () => {
+  state.hangNextQuery = 5; // 两次尝试都卡死
+  const r = await fetch(base() + "/", { headers: authed() });
+  const html = await r.text();
+  check(r.status === 503, "应返回 503，实际 " + r.status);
+  check(html.includes("数据库正在唤醒"), "应显示数据库唤醒提示");
+  check(html.includes("刷新重试"), "应有重试按钮");
+  state.hangNextQuery = 0;
+  // 恢复后再请求应正常
+  const ok = await fetch(base() + "/", { headers: authed() });
+  check(ok.status === 200, "数据库恢复后应返回 200，实际 " + ok.status);
 });
 
 await test("删除转存的文件：数据库和桶里的对象一起清掉", async () => {
