@@ -461,7 +461,8 @@ async function renderHome(url?: URL): Promise<Response> {
     if (urlBtn.disabled) return;
     const link = urlInput.value.trim();
     if (!link) { showToast('[ERROR] 先粘贴一个下载链接'); urlInput.focus(); return; }
-    if (!/^https?:\/\//i.test(link)) { showToast('[ERROR] 链接要以 http:// 或 https:// 开头'); return; }
+    const lowerLink = link.toLowerCase();
+    if (!lowerLink.startsWith('http://') && !lowerLink.startsWith('https://')) { showToast('[ERROR] 链接要以 http:// 或 https:// 开头'); return; }
     const customName = urlName.value.trim();
     urlBtn.disabled = true;
     fprogress.style.display = 'block';
@@ -487,7 +488,7 @@ async function renderHome(url?: URL): Promise<Response> {
         if (done) break;
         buf += decoder.decode(value, { stream: true });
         let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
+        while ((i = buf.indexOf('\\n')) >= 0) {
           const line = buf.slice(0, i).trim();
           buf = buf.slice(i + 1);
           if (!line) continue;

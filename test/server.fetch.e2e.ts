@@ -138,7 +138,58 @@ await test("未登录：首页看不到转存入口，接口返回 401", async (
   check(String((await r.json()).error).includes("登录"), "错误提示应提到登录");
 });
 
-await test("登录后：首页有链接转存入口", async () => {
+// 检查渲染后的页面里每段内联 <script> 都能被浏览器正常解析（模板字符串转义踩过坑）
+function checkInlineScripts(html: string) {
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]!);
+  check(scripts.length >= 2, "首页应有多段内联脚本，实际 " + scripts.length);
+  scripts.forEach((code, i) => {
+    try {
+      new Function(code);
+    } catch (e) {
+      const msg = (e as Error).message;
+      const idx = code.search(/https\?:|indexOf\(/);
+      throw new Error(`第 ${i + 1} 段内联脚本语法错误：${msg}` + (idx >= 0 ? `（附近：${JSON.stringify(code.slice(Math.max(0, idx - 40), idx + 60))}）` : ""));
+    }
+  });
+}
+
+// 用最小 DOM 桩把首页脚本真正跑一遍，确认初始化不抛异常、事件都绑上了
+function smokeRunHomeScript(html: string) {
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]!);
+  const home = scripts[scripts.length - 1]!;
+  const listeners: string[] = [];
+  const makeEl = (id: string) => ({
+    id,
+    style: {} as Record<string, string>,
+    dataset: {} as Record<string, string>,
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    disabled: false,
+    classList: { add() {}, remove() {} },
+    addEventListener(type: string) {
+      listeners.push(id + ":" + type);
+    },
+    click() {},
+    focus() {},
+  });
+  const document = {
+    getElementById: (id: string) => makeEl(id),
+    querySelector: () => null,
+    addEventListener() {},
+  };
+  const location = { origin: "http://example.test", reload() {} };
+  const navigator = { clipboard: { writeText: async () => {} } };
+  new Function("document", "location", "navigator", home)(document, location, navigator);
+  check(listeners.includes("drop:click"), "上传区点击事件应已绑定");
+  check(listeners.includes("drop:drop"), "拖拽上传事件应已绑定");
+  check(listeners.includes("file:change"), "文件选择事件应已绑定");
+  check(listeners.includes("url-input:keydown"), "链接输入框回车事件应已绑定");
+  check(listeners.includes("url-btn:click") || html.includes('onclick="fetchUrl()"'), "转存按钮应已绑定点击事件");
+  check(listeners.includes("url-cancel:click") || html.includes('onclick="cancelFetchUrl()"'), "取消按钮应已绑定点击事件");
+}
+
+await test("登录后：首页有链接转存入口，且渲染出的内联脚本语法正确", async () => {
   const html = await (await fetch(base() + "/", { headers: authed() })).text();
   check(html.includes('id="url-input"'), "应有 url-input 输入框");
   check(html.includes('id="url-name"'), "应有 url-name 输入框");
@@ -146,6 +197,8 @@ await test("登录后：首页有链接转存入口", async () => {
   check(html.includes('id="url-cancel"'), "应有取消按钮");
   check(html.includes("cancelFetchUrl"), "应有取消转存的函数");
   check(html.includes("async function fetchUrl()"), "应有前端 fetchUrl 函数");
+  checkInlineScripts(html);
+  smokeRunHomeScript(html);
 });
 
 await test("非法链接直接 400，不进事件流", async () => {
