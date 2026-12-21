@@ -4,7 +4,16 @@
 import { SQL } from "bun";
 import service from "./service.ts";
 import { PREVIEW_LIBS, PREVIEW_CSS, PREVIEW_JS, previewKind, mimeFor, needsSandbox } from "./preview.ts";
-import { ALLOW_PRIVATE_FETCH, RemoteError, assertUrlAllowed, startFetchJob } from "./remote.ts";
+import { ALLOW_PRIVATE_FETCH, RemoteError, assertUrlAllowed, sanitizeFileName, startFetchJob } from "./remote.ts";
+import {
+  DebridError,
+  createDebridClient,
+  isCnPanHost,
+  isMagnetLink,
+  type DebridClient,
+  type DebridProvider,
+  type TorrentInfo,
+} from "./debrid.ts";
 
 const { db, store } = service.load();
 const s3 = new Bun.S3Client({
@@ -108,6 +117,26 @@ try {
   console.error("启动时初始化数据库失败，稍后请求会自动重试：", e);
 }
 
+// 解析服务配置（磁力/种子/网盘链接代下载）：存在 site_config 里，和登录密码一样在首页配置。
+// Token 是敏感信息，只存数据库、不回显到页面，日志里也不打印。
+let debridCfg: { provider: DebridProvider; token: string } | null = null;
+let debridCfgLoaded = false;
+async function loadDebridCfg() {
+  const rows = (await dbQuery((conn) => conn`SELECT key, value FROM site_config WHERE key IN ('debrid_provider', 'debrid_token')`)) as {
+    key: string;
+    value: string;
+  }[];
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  const token = (map.get("debrid_token") ?? "").trim();
+  const provider: DebridProvider = map.get("debrid_provider") === "alldebrid" ? "alldebrid" : "realdebrid";
+  debridCfg = token ? { provider, token } : null;
+  debridCfgLoaded = true;
+}
+async function getDebridCfg() {
+  if (!debridCfgLoaded) await loadDebridCfg();
+  return debridCfg;
+}
+
 function adminToken(): string {
   return new Bun.CryptoHasher("sha256").update(`admin:${adminPwHash}`).digest("hex");
 }
@@ -163,6 +192,10 @@ async function listFiles(): Promise<FileRow[]> {
 
 async function renderHome(url?: URL): Promise<Response> {
   const pwErr = url?.searchParams.has("pwerr") ?? false;
+  const debridOk = url?.searchParams.has("debridok") ?? false;
+  const debridErr = url?.searchParams.has("debriderr") ?? false;
+  const debrid = await getDebridCfg();
+  const debridLabel = debrid ? (debrid.provider === "alldebrid" ? "AllDebrid" : "Real-Debrid") : "";
   const files = await listFiles();
   const total = files.reduce((s, f) => s + Number(f.size), 0);
   // 每个方块约 500MB，最多 20 格（约 10GB），只做视觉参考
@@ -271,6 +304,16 @@ async function renderHome(url?: URL): Promise<Response> {
   #url-name { flex: 0 1 170px; }
   .urlrow-form .btn { padding: 8px 14px; }
   .urlrow-form .btn:disabled { opacity: .5; cursor: wait; }
+  .pwrow select { background: #04070b; border: 1px solid var(--line); border-radius: 6px; color: var(--text); padding: 7px 8px; font: inherit; outline: none; }
+  .pwrow select:focus { border-color: var(--green); }
+  #tfiles { display: none; border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 18px; background: rgba(0,255,157,.03); font-size: 12.5px; }
+  #tfiles .tf-title { color: var(--green); margin-bottom: 8px; word-break: break-all; }
+  #tfiles .tf-list { max-height: 220px; overflow: auto; margin-bottom: 10px; display: flex; flex-direction: column; gap: 6px; }
+  #tfiles label.tf-item { display: flex; align-items: center; gap: 8px; cursor: pointer; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--text); }
+  #tfiles label.tf-item:hover { border-color: var(--green); }
+  #tfiles label.tf-item input { accent-color: #00ff9d; }
+  #tfiles .tf-size { color: var(--dim); margin-left: auto; flex-shrink: 0; }
+  #tfiles .tf-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .urlrow-hint { color: #3f5a6b; font-size: 11.5px; margin-top: 8px; }
   #fprogress { display: none; border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin-bottom: 18px; background: rgba(0,212,255,.04); font-size: 13px; }
   #fprogress .pname { color: var(--cyan); margin-bottom: 8px; word-break: break-all; }
@@ -365,13 +408,18 @@ async function renderHome(url?: URL): Promise<Response> {
       </div>
 
       <div class="urlrow">
-        <div class="urlrow-label">[LINK] 链接转存 — 粘贴下载链接，服务器替你下载并存入网盘</div>
+        <div class="urlrow-label">[LINK] 链接转存 — 粘贴直链 / 磁力链接 / .torrent 种子链接，服务器替你下载并存入网盘</div>
         <div class="urlrow-form">
-          <input id="url-input" type="url" placeholder="https://example.com/file.zip" autocomplete="off" spellcheck="false">
+          <input id="url-input" type="text" placeholder="https://example.com/file.zip 或 magnet:?xt=urn:btih:..." autocomplete="off" spellcheck="false">
           <input id="url-name" type="text" placeholder="文件名（可选）" autocomplete="off">
           <button id="url-btn" class="btn primary" type="button" onclick="fetchUrl()">转存到网盘</button>
         </div>
-        <div class="urlrow-hint">// 支持 http/https 直链 · 文件名留空则自动识别 · 单个文件上限 1GB</div>
+        <div class="urlrow-hint">// 支持 http/https 直链、magnet 磁力链接、.torrent 种子链接 · 磁力/种子/网盘链接需先在下方配置解析服务 · 单个文件上限 1GB${debrid ? ` · 解析服务：${debridLabel} 已配置` : ""}</div>
+      </div>
+      <div id="tfiles">
+        <div class="tf-title" id="tf-title"></div>
+        <div class="tf-list" id="tf-list"></div>
+        <button id="tf-go" class="btn primary" type="button" onclick="startTorrentFetch()">转存选中的文件</button>
       </div>
       <div id="fprogress">
         <div class="fhead"><div class="pname" id="fpname"></div><button id="url-cancel" class="btn" type="button" onclick="cancelFetchUrl()">取消</button></div>
@@ -387,6 +435,22 @@ async function renderHome(url?: URL): Promise<Response> {
         </form>
       </div>
       ${pwErr ? `<div class="pwrow" style="color:var(--red)">[ERROR] 当前密码不对，没改成</div>` : ""}
+
+      <div class="pwrow">
+        <span>[DEBRID] 磁力/网盘解析</span>
+        <form method="post" action="/set-debrid" style="display:flex;gap:8px;flex:1;min-width:0;flex-wrap:wrap">
+          <select name="provider">
+            <option value="realdebrid" ${debrid?.provider !== "alldebrid" ? "selected" : ""}>Real-Debrid</option>
+            <option value="alldebrid" ${debrid?.provider === "alldebrid" ? "selected" : ""}>AllDebrid</option>
+          </select>
+          <input name="token" type="password" autocomplete="off" placeholder="${debrid ? `已配置 ${debridLabel}（留空不改，填新的则替换）` : "粘贴 API Token（Real-Debrid / AllDebrid）"}">
+          <button class="btn" type="submit">${debrid ? "更新" : "保存"}</button>
+          ${debrid ? `<button class="btn danger" type="submit" name="action" value="clear">清除</button>` : ""}
+        </form>
+      </div>
+      ${debridOk ? `<div class="pwrow" style="color:var(--green)">[OK] 解析服务已保存</div>` : ""}
+      ${debridErr ? `<div class="pwrow" style="color:var(--red)">[ERROR] 解析服务保存失败：Token 无效或网络不通</div>` : ""}
+      <div class="urlrow-hint" style="margin:-6px 2px 14px">// 解析服务把磁力链接 / .torrent 种子 / 它支持的网盘链接变成直链再转存；百度网盘、夸克等国内网盘不支持。Token 只存在你自己的数据库里，不会回显。</div>
 
       <div id="progress">
         <div class="pname" id="pname"></div>
@@ -513,38 +577,83 @@ async function renderHome(url?: URL): Promise<Response> {
   const fprogress = document.getElementById('fprogress');
   const fpname = document.getElementById('fpname');
   const fpfill = document.getElementById('fpfill');
+  const tfiles = document.getElementById('tfiles');
+  const tflist = document.getElementById('tf-list');
+  const tftitle = document.getElementById('tf-title');
   let urlAbort = null;
+  let pickResolver = null;
   function cancelFetchUrl() {
     if (urlAbort) urlAbort.abort();
   }
   urlInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') fetchUrl(); });
   urlName.addEventListener('keydown', (e) => { if (e.key === 'Enter') fetchUrl(); });
-  async function fetchUrl() {
-    if (urlBtn.disabled) return;
-    const link = urlInput.value.trim();
-    if (!link) { showToast('[ERROR] 先粘贴一个下载链接'); urlInput.focus(); return; }
-    const lowerLink = link.toLowerCase();
-    if (!lowerLink.startsWith('http://') && !lowerLink.startsWith('https://')) { showToast('[ERROR] 链接要以 http:// 或 https:// 开头'); return; }
-    const customName = urlName.value.trim();
-    urlBtn.disabled = true;
-    fprogress.style.display = 'block';
-    fpfill.style.width = '0%';
-    fpname.textContent = '> 正在连接 ' + link + ' …';
-    const ac = new AbortController();
-    urlAbort = ac;
-    let curName = '';
+  function isMagnetLink(link) { return link.toLowerCase().startsWith('magnet:?'); }
+  function isTorrentUrl(link) {
+    try { return new URL(link).pathname.toLowerCase().endsWith('.torrent'); } catch (e) { return false; }
+  }
+  function hideTFiles() {
+    tfiles.style.display = 'none';
+    tflist.innerHTML = '';
+    pickResolver = null;
+  }
+  function sleepAbort(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) { reject(new DOMException('aborted', 'AbortError')); return; }
+      function onAbort() { clearTimeout(t); reject(new DOMException('aborted', 'AbortError')); }
+      const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  function pickTorrentFile(files, signal) {
+    return new Promise((resolve, reject) => {
+      tflist.innerHTML = '';
+      tftitle.textContent = '> 种子里有 ' + files.length + ' 个文件，选一个转存（按大小排序，最多显示 50 个）';
+      files.slice(0, 50).forEach((f, i) => {
+        const label = document.createElement('label');
+        label.className = 'tf-item';
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'tfile';
+        radio.value = f.id;
+        if (i === 0) radio.checked = true;
+        const nameEl = document.createElement('span');
+        nameEl.className = 'tf-name';
+        nameEl.textContent = f.name;
+        nameEl.title = f.name;
+        const sizeEl = document.createElement('span');
+        sizeEl.className = 'tf-size';
+        sizeEl.textContent = fmtSize(f.size);
+        label.appendChild(radio);
+        label.appendChild(nameEl);
+        label.appendChild(sizeEl);
+        tflist.appendChild(label);
+      });
+      tfiles.style.display = 'block';
+      pickResolver = resolve;
+      signal.addEventListener('abort', () => { hideTFiles(); reject(new DOMException('aborted', 'AbortError')); }, { once: true });
+    });
+  }
+  function startTorrentFetch() {
+    if (!pickResolver) return;
+    const checked = tflist.querySelector('input[name="tfile"]:checked');
+    if (!checked) { showToast('[ERROR] 先选一个文件'); return; }
+    const r = pickResolver;
+    pickResolver = null;
+    tfiles.style.display = 'none';
+    r(checked.value);
+  }
+  async function streamFetch(endpoint, payload, ac, curName) {
+    const r = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: ac.signal });
+    if (!r.ok || !r.body) {
+      let msg = '转存失败';
+      try { msg = (await r.json()).error || msg; } catch (e) {}
+      throw new Error(msg);
+    }
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
     let finished = false;
-    let reader = null;
     try {
-      const r = await fetch('/fetch-url', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: link, name: customName }), signal: ac.signal });
-      if (!r.ok || !r.body) {
-        let msg = '转存失败';
-        try { msg = (await r.json()).error || msg; } catch {}
-        throw new Error(msg);
-      }
-      reader = r.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -555,7 +664,7 @@ async function renderHome(url?: URL): Promise<Response> {
           buf = buf.slice(i + 1);
           if (!line) continue;
           let ev;
-          try { ev = JSON.parse(line); } catch { continue; }
+          try { ev = JSON.parse(line); } catch (e) { continue; }
           if (ev.type === 'start') {
             curName = ev.name || '';
             fpname.textContent = '> 正在下载 ' + curName + (ev.total > 0 ? '（' + fmtSize(ev.total) + '）' : '') + ' …';
@@ -569,7 +678,6 @@ async function renderHome(url?: URL): Promise<Response> {
             }
           } else if (ev.type === 'done') {
             finished = true;
-            urlAbort = null;
             fpfill.style.width = '100%';
             fpname.textContent = '> 转存完成 ' + ev.name + '（' + fmtSize(ev.size) + '），正在刷新列表…';
             showToast('[OK] 转存成功：' + ev.name);
@@ -580,12 +688,84 @@ async function renderHome(url?: URL): Promise<Response> {
         }
       }
       if (!finished) throw new Error('连接中断，转存没完成');
+    } finally {
+      try { reader.cancel(); } catch (e) {}
+    }
+  }
+  async function debridFlow(link, customName, ac) {
+    fpname.textContent = '> 正在提交到解析服务 …';
+    const r = await fetch('/debrid/add', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ link: link }), signal: ac.signal });
+    let data = null;
+    try { data = await r.json(); } catch (e) {}
+    if (!r.ok || !data) throw new Error((data && data.error) || '解析服务请求失败');
+    if (data.kind !== 'torrent') throw new Error('解析服务返回了无法识别的内容');
+    const tid = data.id;
+    let files = data.files || [];
+    let selected = data.selected || null;
+    let state = { status: data.status, progress: data.progress || 0, name: data.name || '', error: data.error || null };
+    while (true) {
+      if (ac.signal.aborted) throw new DOMException('aborted', 'AbortError');
+      if (state.status === 'error') throw new Error(state.error || '种子解析失败');
+      if (state.status === 'selecting' && files.length > 1 && !selected) {
+        fpname.textContent = '> 种子已解析，请选择要转存的文件（在下方列表里选）';
+        selected = await pickTorrentFile(files, ac.signal);
+        const sr = await fetch('/debrid/select', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: tid, fileId: selected }), signal: ac.signal });
+        let sj = null;
+        try { sj = await sr.json(); } catch (e) {}
+        if (!sr.ok) throw new Error((sj && sj.error) || '选择文件失败');
+      }
+      if (state.status === 'ready') {
+        if (!files.length) throw new Error('种子里没有可转存的文件');
+        if (!selected) selected = files[0].id;
+        fpfill.style.width = '100%';
+        fpname.textContent = '> 解析服务已备好文件，开始转存 …';
+        await streamFetch('/debrid/fetch', { id: tid, fileId: selected, name: customName }, ac, state.name);
+        return;
+      }
+      if (state.status === 'converting') {
+        fpname.textContent = '> 解析服务正在解析种子' + (state.name ? '：' + state.name : '') + ' …';
+      } else if (state.status === 'selecting') {
+        fpname.textContent = '> 正在等待选择文件 …';
+      } else {
+        const pct = Math.max(0, Math.min(100, Number(state.progress) || 0));
+        fpfill.style.width = pct + '%';
+        fpname.textContent = '> 解析服务正在下载种子' + (state.name ? '：' + state.name : '') + ' … ' + pct + '%';
+      }
+      await sleepAbort(1500, ac.signal);
+      const sr = await fetch('/debrid/status?id=' + encodeURIComponent(tid), { signal: ac.signal });
+      let sj = null;
+      try { sj = await sr.json(); } catch (e) {}
+      if (!sr.ok) throw new Error((sj && sj.error) || '查询种子状态失败');
+      state = sj;
+      if (Array.isArray(sj.files) && sj.files.length) files = sj.files;
+      if (sj.selected) selected = sj.selected;
+    }
+  }
+  async function fetchUrl() {
+    if (urlBtn.disabled) return;
+    const link = urlInput.value.trim();
+    if (!link) { showToast('[ERROR] 先粘贴一个下载链接'); urlInput.focus(); return; }
+    const magnet = isMagnetLink(link);
+    const lowerLink = link.toLowerCase();
+    if (!magnet && !lowerLink.startsWith('http://') && !lowerLink.startsWith('https://')) { showToast('[ERROR] 链接要以 http:// 或 https:// 开头，或者 magnet:? 磁力链接'); return; }
+    const customName = urlName.value.trim();
+    const viaDebrid = magnet || isTorrentUrl(link);
+    urlBtn.disabled = true;
+    fprogress.style.display = 'block';
+    fpfill.style.width = '0%';
+    fpname.textContent = viaDebrid ? '> 正在提交到解析服务 …' : '> 正在连接 ' + link + ' …';
+    const ac = new AbortController();
+    urlAbort = ac;
+    try {
+      if (viaDebrid) await debridFlow(link, customName, ac);
+      else await streamFetch('/fetch-url', { url: link, name: customName }, ac, '');
+      urlAbort = null;
     } catch (e) {
+      hideTFiles();
       fprogress.style.display = 'none';
       urlBtn.disabled = false;
       urlAbort = null;
-      if (reader) { try { reader.cancel(); } catch {} }
-      if (e && e.name === 'AbortError') showToast('[OK] 已取消转存');
+      if (e && (e.name === 'AbortError' || ac.signal.aborted)) showToast('[OK] 已取消转存');
       else showToast('[ERROR] ' + (e && e.message ? e.message : '转存失败'));
     }
   }
@@ -717,28 +897,61 @@ async function handleComplete(req: Request): Promise<Response> {
   return Response.json({ id, url: `/f/${id}` });
 }
 
+// 已经确认解析服务不支持的网盘域名，下次直接跳过解锁尝试
+const debridUnsupportedHosts = new Set<string>();
+
 // 链接转存：服务器把远程链接的文件流式下载进桶存储。进度用 NDJSON 实时推给浏览器，
 // 响应头立刻返回（不卡平台「60 秒内必须开始返回」的限制）；完成后登记到数据库，
 // 中途失败或被取消就把桶里的半截文件删掉。
+// 配置了解析服务时，网盘链接会先尝试交给解析服务解锁成直链；解不了再按普通直链处理。
 async function handleFetchUrl(req: Request): Promise<Response> {
   const body = (await req.json().catch(() => ({}))) as { url?: string; name?: string };
   const rawUrl = (body.url ?? "").trim();
   if (!rawUrl) return Response.json({ error: "先粘贴一个下载链接" }, { status: 400 });
+  if (isMagnetLink(rawUrl) || rawUrl.toLowerCase().startsWith("magnet:")) {
+    return Response.json({ error: "磁力链接要走解析服务：请在下方填好 Token 后再粘贴磁力链接" }, { status: 400 });
+  }
   try {
     await assertUrlAllowed(rawUrl, ALLOW_PRIVATE_FETCH);
   } catch (e) {
     return Response.json({ error: e instanceof RemoteError ? e.message : "链接不对" }, { status: 400 });
   }
+  let targetUrl = rawUrl;
+  let targetName = (body.name ?? "").trim();
+  const cfg = await getDebridCfg();
+  if (cfg) {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    if (!host.endsWith("real-debrid.com") && !host.endsWith("alldebrid.com") && !debridUnsupportedHosts.has(host)) {
+      try {
+        const client = createDebridClient(cfg.provider, cfg.token);
+        const un = await client.unrestrict(rawUrl);
+        targetUrl = un.url;
+        if (!targetName && un.name) targetName = un.name;
+        if (un.size && un.size > MAX_FILE_SIZE) {
+          return Response.json({ error: `文件太大了，单个文件上限 ${fmtSize(MAX_FILE_SIZE)}（远程文件 ${fmtSize(un.size)}）` }, { status: 400 });
+        }
+      } catch (e) {
+        if (e instanceof DebridError) {
+          if (e.kind === "auth" || e.kind === "limit") return Response.json({ error: e.message }, { status: 400 });
+          if (e.kind === "unsupported") {
+            debridUnsupportedHosts.add(host);
+            if (isCnPanHost(host)) {
+              return Response.json({ error: "百度网盘、夸克等国内网盘不支持（解析服务也解不了），请换成可直接下载的直链" }, { status: 400 });
+            }
+          }
+        }
+      }
+    }
+  }
   if (activeFetches >= MAX_ACTIVE_FETCHES) return Response.json({ error: "同时转存的任务太多，等前面的完成再试" }, { status: 429 });
-  const customName = (body.name ?? "").trim();
   const id = newId();
   const putUrl = s3.presign(id, { method: "PUT", expiresIn: 3600 });
   activeFetches++;
   let stream: ReadableStream<Uint8Array>;
   try {
     stream = startFetchJob({
-      url: rawUrl,
-      name: customName,
+      url: targetUrl,
+      name: targetName,
       id,
       putUrl,
       maxSize: MAX_FILE_SIZE,
@@ -762,6 +975,296 @@ async function handleFetchUrl(req: Request): Promise<Response> {
       "x-accel-buffering": "no",
     },
   });
+}
+
+// ===================== 解析服务（磁力 / 种子 / 网盘链接） =====================
+
+const TORRENT_FILE_MAX = 5 * 1024 * 1024;
+
+function debridFail(e: unknown): Response {
+  if (e instanceof DebridError) {
+    const clientErr = e.kind === "auth" || e.kind === "unsupported" || e.kind === "notready" || e.kind === "limit";
+    return Response.json({ error: e.message }, { status: clientErr ? 400 : 502 });
+  }
+  console.error("debrid request failed:", e);
+  return Response.json({ error: "解析服务请求失败，稍后再试" }, { status: 502 });
+}
+
+function debridJson(info: TorrentInfo) {
+  return {
+    kind: "torrent" as const,
+    id: info.id,
+    status: info.status,
+    progress: info.progress,
+    name: info.name,
+    files: info.files.slice(0, 100),
+    selected: info.selectedIds.length === 1 ? info.selectedIds[0]! : null,
+    error: info.error ?? null,
+  };
+}
+
+// 从 http(s) 链接下载 .torrent 种子文件：每一跳都重新做内网检查，限制 5MB
+async function downloadTorrentFile(rawUrl: string): Promise<{ bytes: Uint8Array; name: string }> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 20000);
+  try {
+    let current = await assertUrlAllowed(rawUrl, ALLOW_PRIVATE_FETCH);
+    let res: Response | null = null;
+    for (let hop = 0; hop <= 5; hop++) {
+      res = await fetch(current, {
+        redirect: "manual",
+        signal: ac.signal,
+        headers: {
+          "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          accept: "*/*",
+        },
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const loc = res.headers.get("location");
+        await res.body?.cancel().catch(() => {});
+        if (!loc) throw new RemoteError(`下载种子文件失败（HTTP ${res.status}）`);
+        if (hop === 5) throw new RemoteError("种子链接跳转次数太多");
+        let next: URL;
+        try { next = new URL(loc, current); } catch { throw new RemoteError("种子链接的跳转地址不对"); }
+        current = await assertUrlAllowed(next.href, ALLOW_PRIVATE_FETCH);
+        continue;
+      }
+      break;
+    }
+    if (!res || !res.ok) {
+      await res?.body?.cancel().catch(() => {});
+      throw new RemoteError(`下载种子文件失败（HTTP ${res?.status ?? 0}）`);
+    }
+    const declared = Number(res.headers.get("content-length") ?? 0);
+    if (declared > TORRENT_FILE_MAX) {
+      await res.body?.cancel().catch(() => {});
+      throw new RemoteError("这个文件太大了，不像是一个 .torrent 种子文件");
+    }
+    const reader = res.body?.getReader();
+    if (!reader) throw new RemoteError("种子链接返回了空内容");
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > TORRENT_FILE_MAX) {
+        await reader.cancel().catch(() => {});
+        throw new RemoteError("这个文件太大了，不像是一个 .torrent 种子文件");
+      }
+      chunks.push(value);
+    }
+    if (total === 0) throw new RemoteError("种子链接返回了空文件");
+    const bytes = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      bytes.set(c, off);
+      off += c.byteLength;
+    }
+    // bencode 字典以 d 开头；下到 HTML 登录页/错误页说明链接不对
+    if (bytes[0] !== 0x64) throw new RemoteError("下载到的不是 .torrent 文件（可能需要登录或链接已失效）");
+    const rawSeg = current.pathname.split("/").filter(Boolean).pop() ?? "";
+    let seg = rawSeg;
+    try { seg = decodeURIComponent(rawSeg); } catch {}
+    const name = sanitizeFileName(seg.toLowerCase().endsWith(".torrent") ? seg : "file.torrent") || "file.torrent";
+    return { bytes, name };
+  } catch (e) {
+    if (e instanceof RemoteError) throw e;
+    if (ac.signal.aborted) throw new RemoteError("下载种子文件超时");
+    throw new RemoteError("下载种子文件失败，链接可能无法访问");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 磁力链接刚提交时解析服务要先把磁力转成种子元数据，这里最多等一小会儿
+async function waitTorrentFiles(client: DebridClient, id: string, waitMs: number): Promise<TorrentInfo> {
+  const deadline = Date.now() + waitMs;
+  let info = await client.getTorrent(id);
+  while (info.files.length === 0 && info.status !== "error" && info.status !== "ready" && Date.now() < deadline) {
+    await Bun.sleep(800);
+    info = await client.getTorrent(id);
+  }
+  return info;
+}
+
+async function handleDebridAdd(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { link?: string };
+  const link = (body.link ?? "").trim();
+  if (!link) return Response.json({ error: "先粘贴磁力链接或 .torrent 种子链接" }, { status: 400 });
+  const cfg = await getDebridCfg();
+  if (!cfg) return Response.json({ error: "还没配置解析服务：先在首页下方填 Real-Debrid / AllDebrid 的 API Token" }, { status: 400 });
+  const client = createDebridClient(cfg.provider, cfg.token);
+  try {
+    let tid = "";
+    if (isMagnetLink(link)) {
+      if (link.length > 8192) return Response.json({ error: "磁力链接太长了" }, { status: 400 });
+      tid = await client.addMagnet(link);
+    } else {
+      let u: URL;
+      try {
+        u = await assertUrlAllowed(link, ALLOW_PRIVATE_FETCH);
+      } catch (e) {
+        return Response.json({ error: e instanceof RemoteError ? e.message : "链接不对" }, { status: 400 });
+      }
+      if (!u.pathname.toLowerCase().endsWith(".torrent")) {
+        return Response.json({ error: "只支持 magnet 磁力链接或 .torrent 种子文件链接" }, { status: 400 });
+      }
+      let tfile: { bytes: Uint8Array; name: string };
+      try {
+        tfile = await downloadTorrentFile(link);
+      } catch (e) {
+        return Response.json({ error: e instanceof RemoteError ? e.message : "下载种子文件失败" }, { status: 400 });
+      }
+      tid = await client.addTorrent(tfile.bytes, tfile.name);
+    }
+    let info = await waitTorrentFiles(client, tid, 15000);
+    if (info.status === "error") return Response.json({ error: info.error || "种子解析失败" }, { status: 400 });
+    // 种子只有一个文件时直接替用户勾上，省一步
+    if (info.files.length === 1 && info.status === "selecting" && info.selectedIds.length === 0) {
+      await client.selectFiles(tid, [info.files[0]!.id]);
+      info = await client.getTorrent(tid);
+    }
+    return Response.json(debridJson(info));
+  } catch (e) {
+    return debridFail(e);
+  }
+}
+
+async function handleDebridStatus(url: URL): Promise<Response> {
+  const id = (url.searchParams.get("id") ?? "").trim();
+  if (!id) return Response.json({ error: "缺少种子编号" }, { status: 400 });
+  const cfg = await getDebridCfg();
+  if (!cfg) return Response.json({ error: "还没配置解析服务" }, { status: 400 });
+  try {
+    const client = createDebridClient(cfg.provider, cfg.token);
+    const info = await client.getTorrent(id);
+    return Response.json(debridJson(info));
+  } catch (e) {
+    return debridFail(e);
+  }
+}
+
+async function handleDebridSelect(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { id?: string; fileId?: string };
+  const id = String(body.id ?? "").trim();
+  const fileId = String(body.fileId ?? "").trim();
+  if (!id || !fileId) return Response.json({ error: "缺少种子或文件编号" }, { status: 400 });
+  const cfg = await getDebridCfg();
+  if (!cfg) return Response.json({ error: "还没配置解析服务" }, { status: 400 });
+  try {
+    const client = createDebridClient(cfg.provider, cfg.token);
+    const info = await client.getTorrent(id);
+    if (info.status !== "selecting") return Response.json({ error: "现在不能选文件（种子已在下载或已完成）" }, { status: 400 });
+    if (!info.files.some((f) => f.id === fileId)) return Response.json({ error: "种子里没有这个文件" }, { status: 400 });
+    await client.selectFiles(id, [fileId]);
+    return Response.json({ ok: true });
+  } catch (e) {
+    return debridFail(e);
+  }
+}
+
+async function handleDebridFetch(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { id?: string; fileId?: string; name?: string };
+  const id = String(body.id ?? "").trim();
+  const fileId = String(body.fileId ?? "").trim();
+  const customName = (body.name ?? "").trim();
+  if (!id || !fileId) return Response.json({ error: "缺少种子或文件编号" }, { status: 400 });
+  const cfg = await getDebridCfg();
+  if (!cfg) return Response.json({ error: "还没配置解析服务" }, { status: 400 });
+  if (activeFetches >= MAX_ACTIVE_FETCHES) return Response.json({ error: "同时转存的任务太多，等前面的完成再试" }, { status: 429 });
+  const client = createDebridClient(cfg.provider, cfg.token);
+  let dl: { url: string; name: string; size: number };
+  try {
+    const info = await client.getTorrent(id);
+    if (info.status !== "ready") return Response.json({ error: "种子还没下载完，再等等" }, { status: 400 });
+    dl = await client.getDownloadLink(id, fileId);
+  } catch (e) {
+    return debridFail(e);
+  }
+  if (dl.size > MAX_FILE_SIZE) {
+    return Response.json({ error: `文件太大了，单个文件上限 ${fmtSize(MAX_FILE_SIZE)}（这个文件 ${fmtSize(dl.size)}）` }, { status: 400 });
+  }
+  const fileIdNew = newId();
+  const putUrl = s3.presign(fileIdNew, { method: "PUT", expiresIn: 3600 });
+  activeFetches++;
+  let stream: ReadableStream<Uint8Array>;
+  try {
+    stream = startFetchJob({
+      url: dl.url,
+      name: customName || dl.name,
+      id: fileIdNew,
+      putUrl,
+      maxSize: MAX_FILE_SIZE,
+      allowPrivate: ALLOW_PRIVATE_FETCH,
+      exists: () => s3.file(fileIdNew).exists(),
+      save: async (f) => {
+        await dbQuery((conn) => conn`INSERT INTO file_meta (id, name, mime, size) VALUES (${f.id}, ${f.name}, ${f.mime}, ${f.size})`);
+      },
+      remove: () => s3.delete(fileIdNew),
+      onDone: () => { activeFetches--; },
+      onLog: (err) => console.error("debrid fetch failed:", err),
+    });
+  } catch (e) {
+    activeFetches--;
+    throw e;
+  }
+  return new Response(stream, {
+    headers: {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "cache-control": "no-store",
+      "x-accel-buffering": "no",
+    },
+  });
+}
+
+// 保存 / 清除解析服务配置：先拿 Token 调一次用户信息接口验证，通过才写库
+async function handleSetDebrid(req: Request): Promise<Response> {
+  if (!(await isAuthed(req))) return Response.json({ error: "需要先登录" }, { status: 401 });
+  const ct = req.headers.get("content-type") ?? "";
+  let providerRaw = "realdebrid";
+  let token = "";
+  let action = "";
+  if (ct.includes("application/json")) {
+    const j = (await req.json().catch(() => ({}))) as { provider?: string; token?: string; action?: string };
+    providerRaw = String(j.provider ?? "realdebrid");
+    token = String(j.token ?? "").trim();
+    action = String(j.action ?? "");
+  } else {
+    const form = new URLSearchParams(await req.text());
+    providerRaw = form.get("provider") ?? "realdebrid";
+    token = (form.get("token") ?? "").trim();
+    action = form.get("action") ?? "";
+  }
+  const provider: DebridProvider = providerRaw === "alldebrid" ? "alldebrid" : "realdebrid";
+  const wantsJson = ct.includes("application/json");
+  const ok = () => (wantsJson ? Response.json({ ok: true }) : Response.redirect(new URL("/?debridok=1", req.url), 303));
+  const fail = (msg: string) => (wantsJson ? Response.json({ error: msg }, { status: 400 }) : Response.redirect(new URL("/?debriderr=1", req.url), 303));
+  try {
+    if (action === "clear") {
+      await dbQuery((conn) => conn`DELETE FROM site_config WHERE key IN ('debrid_provider', 'debrid_token')`);
+      debridCfg = null;
+      debridCfgLoaded = true;
+      return ok();
+    }
+    const cur = await getDebridCfg();
+    if (!token) {
+      if (cur && cur.provider === provider) return ok();
+      return fail(cur ? "更换解析服务类型需要重新填写 Token" : "请填写 API Token");
+    }
+    if (token.length > 500) return fail("Token 太长了");
+    const client = createDebridClient(provider, token);
+    await client.getUser();
+    await dbQuery((conn) => conn`INSERT INTO site_config (key, value) VALUES ('debrid_provider', ${provider}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`);
+    await dbQuery((conn) => conn`INSERT INTO site_config (key, value) VALUES ('debrid_token', ${token}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`);
+    debridCfg = { provider, token };
+    debridCfgLoaded = true;
+    return ok();
+  } catch (e) {
+    if (e instanceof DebridError) return fail(e.message);
+    console.error("set-debrid failed:", e);
+    return fail("保存失败，稍后再试");
+  }
 }
 
 // 数据库暂时连不上（多半是实例刚从休眠恢复、旧连接失效正在重连）时的提示页，比干等 60 秒 504 强
@@ -1114,12 +1617,17 @@ Bun.serve({
       if (req.method === "POST" && url.pathname === "/login") return await handleLogin(req);
       if (req.method === "POST" && url.pathname === "/logout") return handleLogout();
       if (req.method === "POST" && url.pathname === "/set-password") return await handleSetPassword(req);
+      if (req.method === "POST" && url.pathname === "/set-debrid") return await handleSetDebrid(req);
       // 管理区（首页、上传、删除）要先登录；没设登录密码时 isAuthed 直接放行
       if (req.method === "GET" && url.pathname === "/") return (await isAuthed(req)) ? await renderHome(url) : renderLoginPage();
       if (req.method === "POST" && url.pathname === "/upload") return (await isAuthed(req)) ? await handleUpload(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname === "/upload-url") return (await isAuthed(req)) ? await handleUploadUrl(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname === "/complete") return (await isAuthed(req)) ? await handleComplete(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname === "/fetch-url") return (await isAuthed(req)) ? await handleFetchUrl(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "POST" && url.pathname === "/debrid/add") return (await isAuthed(req)) ? await handleDebridAdd(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "GET" && url.pathname === "/debrid/status") return (await isAuthed(req)) ? await handleDebridStatus(url) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "POST" && url.pathname === "/debrid/select") return (await isAuthed(req)) ? await handleDebridSelect(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "POST" && url.pathname === "/debrid/fetch") return (await isAuthed(req)) ? await handleDebridFetch(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname.startsWith("/set-file-password/")) return await handleSetFilePassword(url.pathname.slice(19), req);
       if (req.method === "POST" && url.pathname.startsWith("/unlock/")) return await handleUnlock(url.pathname.slice(8), req);
       if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, false);

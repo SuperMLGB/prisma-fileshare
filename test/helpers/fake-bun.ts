@@ -14,8 +14,43 @@ function fakeSql() {
     }
     const text = strings.join("?").replace(/\s+/g, " ").trim();
     if (text.startsWith("CREATE TABLE") || text.startsWith("ALTER TABLE")) return [];
+    if (text.startsWith("SELECT key, value FROM site_config")) {
+      const out: { key: string; value: string }[] = [];
+      if (state.adminPasswordHash) out.push({ key: "admin_password", value: state.adminPasswordHash });
+      for (const [k, v] of state.config) out.push({ key: k, value: v });
+      return out;
+    }
     if (text.startsWith("SELECT value FROM site_config")) {
-      return state.adminPasswordHash ? [{ value: state.adminPasswordHash }] : [];
+      const key = text.includes("'admin_password'") ? "admin_password" : values[0];
+      if (key === "admin_password") return state.adminPasswordHash ? [{ value: state.adminPasswordHash }] : [];
+      return state.config.has(key) ? [{ value: state.config.get(key) }] : [];
+    }
+    if (text.startsWith("INSERT INTO site_config")) {
+      let key: string;
+      let value: any;
+      if (text.includes("'debrid_provider'")) {
+        key = "debrid_provider";
+        value = values[0];
+      } else if (text.includes("'debrid_token'")) {
+        key = "debrid_token";
+        value = values[0];
+      } else {
+        [key, value] = values;
+      }
+      if (key === "admin_password") state.adminPasswordHash = value;
+      else state.config.set(key, value);
+      return [];
+    }
+    if (text.startsWith("DELETE FROM site_config")) {
+      if (text.includes("'debrid_provider'")) {
+        state.config.delete("debrid_provider");
+        state.config.delete("debrid_token");
+      } else if (values[0] === "admin_password") {
+        state.adminPasswordHash = null;
+      } else if (values[0]) {
+        state.config.delete(values[0]);
+      }
+      return [];
     }
     if (text.startsWith("INSERT INTO file_meta")) {
       const [id, name, mime, size] = values;

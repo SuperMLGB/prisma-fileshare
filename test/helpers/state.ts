@@ -3,6 +3,7 @@ export type FakeFile = { id: string; name: string; mime: string; size: number; c
 
 export const state = {
   adminPasswordHash: null as string | null,
+  config: new Map<string, string>(), // site_config 里除 admin_password 外的键（如 debrid_provider / debrid_token）
   files: new Map<string, FakeFile>(),
   inserted: [] as { id: string; name: string; mime: string; size: number }[],
   dbDeleted: [] as string[],

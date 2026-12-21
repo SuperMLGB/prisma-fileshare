@@ -4,7 +4,7 @@
   "description": "Prisma Compute 免费文件分享站",
   "scripts": {
     "build": "bun build src/server.ts --target=bun --outfile dist/server.mjs",
-    "test": "bun test test/remote.test.ts",
+    "test": "bun test test/remote.test.ts test/debrid.test.ts",
     "test:e2e": "bun --preload ./test/helpers/preload.ts ./test/server.fetch.e2e.ts"
   },
   "keywords": [],

@@ -38,10 +38,108 @@ const remoteServer = Bun.serve({
       });
       return new Response(stream);
     }
+    if (u.pathname === "/debrid-single") return new Response("SINGLE-DATA", { headers: { "content-type": "application/octet-stream" } });
+    if (u.pathname === "/debrid-small") return new Response("SMALL", { headers: { "content-type": "text/plain" } });
+    if (u.pathname === "/test.torrent") return new Response("d8:announce4:teste", { headers: { "content-type": "application/x-bittorrent" } });
+    if (u.pathname === "/fake.torrent") return new Response("<html>not a torrent</html>", { headers: { "content-type": "text/html" } });
     return new Response("nope", { status: 404 });
   },
 });
 const remoteBase = `http://127.0.0.1:${remoteServer.port}`;
+
+// ---- 模拟 Real-Debrid 解析服务 ----
+const rdTorrents = new Map<string, any>();
+let rdSeq = 0;
+const rdServer = Bun.serve({
+  port: 0,
+  hostname: "127.0.0.1",
+  async fetch(req) {
+    const u = new URL(req.url);
+    const p = u.pathname.replace(/^\/rest\/1\.0/, "");
+    const auth = req.headers.get("authorization");
+    if (auth !== "Bearer RD_TEST_TOKEN") {
+      return Response.json({ error: "bad_token", error_code: 8 }, { status: 401 });
+    }
+    if (req.method === "GET" && p === "/user") return Response.json({ username: "tester", type: "premium", premium: 999 });
+    if (req.method === "POST" && p === "/torrents/addMagnet") {
+      const form = new URLSearchParams(await req.text());
+      const magnet = form.get("magnet") ?? "";
+      const id = "T" + ++rdSeq;
+      let files: any[] = [];
+      let kind = "";
+      if (magnet.includes("SINGLE")) {
+        kind = "single";
+        files = [{ id: 1, path: "/single.txt", bytes: 11, selected: 0 }];
+      } else if (magnet.includes("MULTI")) {
+        kind = "multi";
+        files = [
+          { id: 1, path: "/big.mkv", bytes: 500, selected: 0 },
+          { id: 2, path: "/small.txt", bytes: 5, selected: 0 },
+        ];
+      } else if (magnet.includes("HUGE")) {
+        kind = "huge";
+        files = [{ id: 1, path: "/huge.iso", bytes: 2 * 1024 * 1024 * 1024, selected: 0 }];
+      } else {
+        kind = "dead";
+        files = [];
+      }
+      rdTorrents.set(id, { id, kind, filename: kind, status: kind === "dead" ? "dead" : "waiting_files_selection", progress: 0, files, links: [], polls: 0 });
+      return Response.json({ id, uri: "https://rd.test/torrents/" + id }, { status: 201 });
+    }
+    if (req.method === "PUT" && p === "/torrents/addTorrent") {
+      const bytes = new Uint8Array(await req.arrayBuffer());
+      const id = "T" + ++rdSeq;
+      if (bytes[0] !== 0x64) return Response.json({ error: "bad_torrent", error_code: 30 }, { status: 400 });
+      rdTorrents.set(id, { id, kind: "torrent", filename: "from-torrent", status: "waiting_files_selection", progress: 0, files: [{ id: 1, path: "/torrent.txt", bytes: 5, selected: 0 }], links: [], polls: 0 });
+      return Response.json({ id, uri: "https://rd.test/torrents/" + id }, { status: 201 });
+    }
+    let m: RegExpMatchArray | null;
+    if (req.method === "GET" && (m = p.match(/^\/torrents\/info\/(.+)$/))) {
+      const t = rdTorrents.get(decodeURIComponent(m[1]!));
+      if (!t) return Response.json({ error: "resource_not_found", error_code: 7 }, { status: 404 });
+      if (t.kind === "dead") return Response.json({ id: t.id, filename: "x", status: "dead", progress: 0, files: [], links: [] });
+      if (t.status === "downloaded") return Response.json({ id: t.id, filename: t.filename, status: "downloaded", progress: 100, files: t.files, links: t.links });
+      if (t.status === "downloading") {
+        t.polls++;
+        if (t.polls >= 2) {
+          t.status = "downloaded";
+          t.links = t.files.filter((f: any) => f.selected === 1).map((f: any) => "https://hoster.example/" + t.id + "/" + f.id);
+          return Response.json({ id: t.id, filename: t.filename, status: "downloaded", progress: 100, files: t.files, links: t.links });
+        }
+        return Response.json({ id: t.id, filename: t.filename, status: "downloading", progress: 50, files: t.files, links: [] });
+      }
+      return Response.json({ id: t.id, filename: t.filename, status: t.status, progress: 0, files: t.files, links: [] });
+    }
+    if (req.method === "POST" && (m = p.match(/^\/torrents\/selectFiles\/(.+)$/))) {
+      const t = rdTorrents.get(decodeURIComponent(m[1]!));
+      if (!t) return new Response(null, { status: 404 });
+      const form = new URLSearchParams(await req.text());
+      const ids = (form.get("files") ?? "").split(",").filter(Boolean);
+      for (const f of t.files) f.selected = ids.includes(String(f.id)) ? 1 : 0;
+      t.status = "downloading";
+      return new Response(null, { status: 204 });
+    }
+    if (req.method === "POST" && p === "/unrestrict/link") {
+      const form = new URLSearchParams(await req.text());
+      const link = form.get("link") ?? "";
+      const hm = link.match(/^https:\/\/hoster\.example\/([^/]+)\/(\d+)$/);
+      if (hm) {
+        const t = rdTorrents.get(hm[1]!);
+        const f = t?.files.find((x: any) => String(x.id) === hm[2]);
+        if (!f) return Response.json({ error: "unavailable_file", error_code: 24 }, { status: 400 });
+        const name = String(f.path).split("/").pop();
+        const dl = name === "small.txt" ? remoteBase + "/debrid-small" : remoteBase + "/debrid-single";
+        return Response.json({ filename: name, filesize: f.bytes, download: dl, link });
+      }
+      if (link === remoteBase + "/unlock-me") {
+        return Response.json({ filename: "unlocked.txt", filesize: Buffer.byteLength("hello 世界\n"), download: remoteBase + "/hello.txt", link });
+      }
+      return Response.json({ error: "unsupported_hoster", error_code: 16 }, { status: 400 });
+    }
+    return new Response("rd unexpected " + req.method + " " + p, { status: 404 });
+  },
+});
+process.env.FS_RD_BASE = `http://127.0.0.1:${rdServer.port}/rest/1.0`;
 
 // ---- 模拟的桶存储（S3 兼容接口的最小子集） ----
 const bucketServer = Bun.serve({
@@ -377,9 +475,178 @@ await test("删除转存的文件：数据库和桶里的对象一起清掉", as
   check(state.dbDeleted.includes(done.id), "应执行过 DELETE FROM file_meta");
 });
 
+// ===================== 解析服务（磁力 / 种子 / 网盘链接） =====================
+
+async function postJson(path: string, body: unknown, opts: { cookie?: boolean } = {}) {
+  return fetch(base() + path, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(opts.cookie === false ? {} : authed()) },
+    body: JSON.stringify(body),
+  });
+}
+
+await test("解析服务未配置：磁力被拒、/debrid/add 提示先配置、未登录 401", async () => {
+  const r1 = await postFetch("magnet:?xt=urn:btih:SINGLE");
+  check(r1.status === 400, "磁力走 /fetch-url 应 400，实际 " + r1.status);
+  check(String((await r1.json()).error).includes("解析服务"), "应提示走解析服务");
+
+  const r2 = await postJson("/debrid/add", { link: "magnet:?xt=urn:btih:SINGLE" });
+  check(r2.status === 400, "未配置时 /debrid/add 应 400，实际 " + r2.status);
+  check(String((await r2.json()).error).includes("还没配置"), "应提示先配置解析服务");
+
+  const r3 = await postJson("/debrid/add", { link: "magnet:?xt=urn:btih:SINGLE" }, { cookie: false });
+  check(r3.status === 401, "未登录 /debrid/add 应 401，实际 " + r3.status);
+  const r4 = await fetch(base() + "/set-debrid", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "provider=realdebrid&token=x" });
+  check(r4.status === 401, "未登录 /set-debrid 应 401，实际 " + r4.status);
+});
+
+await test("配置解析服务：错误 Token 不保存，正确 Token 保存且页面不回显", async () => {
+  const bad = await fetch(base() + "/set-debrid", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", ...authed() },
+    body: "provider=realdebrid&token=WRONG",
+    redirect: "manual",
+  });
+  check(bad.status === 303 && String(bad.headers.get("location")).includes("debriderr=1"), "错误 Token 应重定向到 debriderr");
+  check(!state.config.has("debrid_token"), "错误 Token 不应写入数据库");
+
+  const good = await fetch(base() + "/set-debrid", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", ...authed() },
+    body: "provider=realdebrid&token=RD_TEST_TOKEN",
+    redirect: "manual",
+  });
+  check(good.status === 303 && String(good.headers.get("location")).includes("debridok=1"), "正确 Token 应重定向到 debridok");
+  check(state.config.get("debrid_token") === "RD_TEST_TOKEN", "Token 应写入数据库");
+  check(state.config.get("debrid_provider") === "realdebrid", "provider 应写入数据库");
+
+  const html = await (await fetch(base() + "/", { headers: authed() })).text();
+  check(html.includes("Real-Debrid 已配置"), "首页应显示已配置");
+  check(!html.includes("RD_TEST_TOKEN"), "页面不应回显 Token");
+  check(html.includes('id="tfiles"') && html.includes("startTorrentFetch"), "首页应有种子文件选择面板");
+  checkInlineScripts(html);
+  smokeRunHomeScript(html);
+});
+
+await test("磁力单文件：添加 → 自动选中 → 轮询下载中/完成 → 转存进桶并入库", async () => {
+  const add = await postJson("/debrid/add", { link: "magnet:?xt=urn:btih:SINGLE123" });
+  check(add.status === 200, "添加应 200，实际 " + add.status);
+  const a = await add.json();
+  check(a.kind === "torrent" && a.id, "应返回种子任务");
+  check(a.files.length === 1 && a.files[0].name === "single.txt" && a.files[0].size === 11, "文件列表不对: " + JSON.stringify(a.files));
+  check(a.selected === "1", "单文件应自动选中，实际 " + a.selected);
+
+  let st: any = a;
+  for (let i = 0; i < 5 && st.status !== "ready"; i++) {
+    const sr = await fetch(base() + "/debrid/status?id=" + a.id, { headers: authed() });
+    check(sr.status === 200, "查询状态应 200");
+    st = await sr.json();
+    if (st.status !== "ready") await Bun.sleep(20);
+  }
+  check(st.status === "ready", "轮询后应就绪，实际 " + st.status);
+
+  const before = state.inserted.length;
+  const fr = await postJson("/debrid/fetch", { id: a.id, fileId: a.selected });
+  check(fr.status === 200, "转存应 200，实际 " + fr.status);
+  const events = await readEvents(fr);
+  const done = events.at(-1)!;
+  check(done.type === "done", "最后应是 done，实际 " + JSON.stringify(done));
+  check(done.name === "single.txt" && done.size === 11, "文件名/大小不对: " + JSON.stringify(done));
+  check(Buffer.from(state.bucket.get(done.id)!).toString("utf8") === "SINGLE-DATA", "桶里内容不对");
+  check(state.inserted.length === before + 1 && state.inserted.at(-1)!.name === "single.txt", "应写入数据库");
+});
+
+await test("磁力多文件：返回文件列表待选 → 选 small.txt → 只转存选中的文件", async () => {
+  const add = await postJson("/debrid/add", { link: "magnet:?xt=urn:btih:MULTI123" });
+  const a = await add.json();
+  check(a.kind === "torrent" && a.status === "selecting", "多文件应停在待选状态，实际 " + a.status);
+  check(a.files.length === 2 && a.files[0].name === "big.mkv" && a.files[1].name === "small.txt", "文件应按大小排序: " + JSON.stringify(a.files));
+  check(a.selected === null, "多文件不应自动选");
+
+  const sel = await postJson("/debrid/select", { id: a.id, fileId: "2" });
+  check(sel.status === 200, "选择文件应 200，实际 " + sel.status);
+
+  let st: any = null;
+  for (let i = 0; i < 5; i++) {
+    st = await (await fetch(base() + "/debrid/status?id=" + a.id, { headers: authed() })).json();
+    if (st.status === "ready") break;
+    await Bun.sleep(20);
+  }
+  check(st.status === "ready" && st.selected === "2", "选完后应就绪并记录选中文件: " + JSON.stringify(st));
+
+  const fr = await postJson("/debrid/fetch", { id: a.id, fileId: "2" });
+  const done = (await readEvents(fr)).at(-1)!;
+  check(done.type === "done" && done.name === "small.txt" && done.size === 5, "应转存 small.txt，实际 " + JSON.stringify(done));
+  check(Buffer.from(state.bucket.get(done.id)!).toString("utf8") === "SMALL", "桶里内容不对");
+});
+
+await test(".torrent 种子链接：服务器下载种子文件并提交给解析服务", async () => {
+  const add = await postJson("/debrid/add", { link: remoteBase + "/test.torrent" });
+  check(add.status === 200, "添加种子链接应 200，实际 " + add.status);
+  const a = await add.json();
+  check(a.kind === "torrent" && a.files.length === 1 && a.files[0].name === "torrent.txt", "应解析出种子里的文件: " + JSON.stringify(a));
+  const t = rdTorrents.get(a.id);
+  check(t && t.kind === "torrent", "解析服务应收到 addTorrent 请求");
+});
+
+await test("死种 / 非种子链接 / 超大文件：给出明确错误", async () => {
+  const dead = await postJson("/debrid/add", { link: "magnet:?xt=urn:btih:DEAD123" });
+  check(dead.status === 400, "死种应 400，实际 " + dead.status);
+  check(String((await dead.json()).error).includes("死种"), "应提示死种");
+
+  const notTorrent = await postJson("/debrid/add", { link: remoteBase + "/hello.txt" });
+  check(notTorrent.status === 400, "非 .torrent 链接应 400，实际 " + notTorrent.status);
+  check(String((await notTorrent.json()).error).includes("只支持"), "应提示只支持磁力或种子链接");
+
+  const fakeTorrent = await postJson("/debrid/add", { link: remoteBase + "/fake.torrent" });
+  check(fakeTorrent.status === 400, "下载到的不是种子应 400，实际 " + fakeTorrent.status);
+  const fakeErr = String((await fakeTorrent.json()).error);
+  check(fakeErr.includes("不是 .torrent"), "应提示不是种子文件: " + fakeErr);
+
+  // 超大文件：2GB，转存前就应被 1GB 上限拦住
+  const add = await postJson("/debrid/add", { link: "magnet:?xt=urn:btih:HUGE123" });
+  const a = await add.json();
+  check(a.kind === "torrent", "应创建超大种子任务: " + JSON.stringify(a));
+  let st: any = a;
+  for (let i = 0; i < 5 && st.status !== "ready"; i++) {
+    await Bun.sleep(20);
+    st = await (await fetch(base() + "/debrid/status?id=" + a.id, { headers: authed() })).json();
+  }
+  check(st.status === "ready", "应就绪，实际 " + st.status);
+  const fr = await postJson("/debrid/fetch", { id: a.id, fileId: "1" });
+  check(fr.status === 400, "超大文件应 400，实际 " + fr.status);
+  check(String((await fr.json()).error).includes("上限"), "应提示超过上限");
+});
+
+await test("网盘链接：解析服务解锁成功用解锁后的直链；不支持的直链回退原链接转存", async () => {
+  const unlocked = await postFetch(remoteBase + "/unlock-me");
+  check(unlocked.status === 200, "解锁转存应 200");
+  const d1 = (await readEvents(unlocked)).at(-1)!;
+  check(d1.type === "done" && d1.name === "unlocked.txt" && d1.size === Buffer.byteLength("hello 世界\n"), "应使用解锁后的文件名并成功转存: " + JSON.stringify(d1));
+  check(Buffer.from(state.bucket.get(d1.id)!).toString("utf8") === "hello 世界\n", "内容应来自解锁后的地址");
+
+  const fallback = await postFetch(remoteBase + "/hello.txt");
+  const d2 = (await readEvents(fallback)).at(-1)!;
+  check(d2.type === "done" && d2.name === "greeting.txt", "解析服务不支持时应回退直链转存: " + JSON.stringify(d2));
+});
+
+await test("清除解析服务配置：数据库键删除，磁力重新提示未配置", async () => {
+  const r = await fetch(base() + "/set-debrid", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", ...authed() },
+    body: "provider=realdebrid&token=&action=clear",
+    redirect: "manual",
+  });
+  check(r.status === 303 && String(r.headers.get("location")).includes("debridok=1"), "清除应重定向成功");
+  check(!state.config.has("debrid_token") && !state.config.has("debrid_provider"), "数据库里的键应删除");
+  const add = await postJson("/debrid/add", { link: "magnet:?xt=urn:btih:SINGLE123" });
+  check(add.status === 400 && String((await add.json()).error).includes("还没配置"), "清除后应提示未配置");
+});
+
 app?.stop(true);
 remoteServer.stop(true);
 bucketServer.stop(true);
+rdServer.stop(true);
 console.log(`\n结果：${passed} 通过，${failed.length} 失败`);
 if (failed.length) console.log("失败项：" + failed.join(" / "));
 process.exit(failed.length ? 1 : 0);
