@@ -6,7 +6,8 @@ import { definePrismaConfig } from "prisma/config";
 export default definePrismaConfig({
   composer: composer({
     entry: "./module.ts",
-    extensions: [prismaCloud(), nodeBuild()],
+    // 新加坡区域（首次部署创建项目时生效，之后项目固定在创建时的区域）
+    extensions: [prismaCloud({ region: "ap-southeast-1" }), nodeBuild()],
     state: prismaState(),
   }),
 });
