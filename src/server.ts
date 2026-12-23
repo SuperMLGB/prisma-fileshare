@@ -5,6 +5,8 @@ import { SQL } from "bun";
 import service from "./service.ts";
 import { PREVIEW_LIBS, PREVIEW_CSS, PREVIEW_JS, previewKind, mimeFor, needsSandbox } from "./preview.ts";
 import { ALLOW_PRIVATE_FETCH, RemoteError, assertUrlAllowed, sanitizeFileName, startFetchJob } from "./remote.ts";
+// @ts-ignore parse-torrent 没有自带类型声明
+import parseTorrent from "parse-torrent";
 import {
   DebridError,
   createDebridClient,
@@ -413,8 +415,9 @@ async function renderHome(url?: URL): Promise<Response> {
           <input id="url-input" type="text" placeholder="https://example.com/file.zip 或 magnet:?xt=urn:btih:..." autocomplete="off" spellcheck="false">
           <input id="url-name" type="text" placeholder="文件名（可选）" autocomplete="off">
           <button id="url-btn" class="btn primary" type="button" onclick="fetchUrl()">转存到网盘</button>
+          <button id="local-btn" class="btn" type="button" onclick="localFetch()" title="用这台电脑的浏览器通过 WebTorrent 下载磁力/种子，再上传到网盘，不占用服务器">本机下载</button>
         </div>
-        <div class="urlrow-hint">// 支持 http/https 直链、magnet 磁力链接、.torrent 种子链接 · 磁力/种子/网盘链接需先在下方配置解析服务 · 单个文件上限 1GB${debrid ? ` · 解析服务：${debridLabel} 已配置` : ""}</div>
+        <div class="urlrow-hint">// 支持 http/https 直链、magnet 磁力链接、.torrent 种子链接 · 磁力/种子可配解析服务（下方）或点「本机下载」用浏览器 WebTorrent 下载（不占服务器，但只能连 WebRTC 对端，速度看种子） · 单个文件上限 1GB${debrid ? ` · 解析服务：${debridLabel} 已配置` : ""}</div>
       </div>
       <div id="tfiles">
         <div class="tf-title" id="tf-title"></div>
@@ -767,6 +770,167 @@ async function renderHome(url?: URL): Promise<Response> {
       urlAbort = null;
       if (e && (e.name === 'AbortError' || ac.signal.aborted)) showToast('[OK] 已取消转存');
       else showToast('[ERROR] ' + (e && e.message ? e.message : '转存失败'));
+    }
+  }
+  let wtClient = null;
+  function loadWebTorrent() {
+    if (window.WebTorrent) return Promise.resolve();
+    if (!loadWebTorrent.p) {
+      loadWebTorrent.p = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = '/preview-lib/webtorrent.js';
+        s.onload = () => resolve();
+        s.onerror = () => { loadWebTorrent.p = null; reject(new Error('加载浏览器 BT 引擎失败，刷新页面重试')); };
+        document.head.appendChild(s);
+      });
+    }
+    return loadWebTorrent.p;
+  }
+  async function localFetch() {
+    if (urlBtn.disabled) return;
+    const link = urlInput.value.trim();
+    if (!link) { showToast('[ERROR] 先粘贴一个磁力链接或 .torrent 种子链接'); urlInput.focus(); return; }
+    const magnet = isMagnetLink(link);
+    const lowerLink = link.toLowerCase();
+    const torrentUrl = !magnet && (lowerLink.startsWith('http://') || lowerLink.startsWith('https://')) && isTorrentUrl(link);
+    if (!magnet && !torrentUrl) { showToast('[ERROR] 本机下载只支持 magnet 磁力链接或 .torrent 种子链接，直链请点「转存到网盘」'); return; }
+    const customName = urlName.value.trim();
+    const localBtn = document.getElementById('local-btn');
+    urlBtn.disabled = true;
+    if (localBtn) localBtn.disabled = true;
+    fprogress.style.display = 'block';
+    fpfill.style.width = '0%';
+    fpname.textContent = '> 正在加载浏览器 BT 引擎 …';
+    const ac = new AbortController();
+    urlAbort = ac;
+    let uploadId = null;
+    let xhr = null;
+    const stopClient = () => {
+      try { if (wtClient) wtClient.destroy(); } catch (e) {}
+      wtClient = null;
+    };
+    const cleanup = () => {
+      stopClient();
+      urlAbort = null;
+      urlBtn.disabled = false;
+      if (localBtn) localBtn.disabled = false;
+    };
+    ac.signal.addEventListener('abort', () => {
+      try { if (xhr) xhr.abort(); } catch (e) {}
+      stopClient();
+    }, { once: true });
+    try {
+      await loadWebTorrent();
+      if (!window.WebTorrent || !window.WebTorrent.WEBRTC_SUPPORT) throw new Error('当前浏览器不支持 WebRTC，没法本机下载');
+      let torrentId = link;
+      if (torrentUrl) {
+        fpname.textContent = '> 正在获取种子文件 …';
+        const tr = await fetch('/torrent-file', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: link }), signal: ac.signal });
+        let tj = null;
+        try { tj = await tr.json(); } catch (e) {}
+        if (!tr.ok || !tj || !tj.magnet) throw new Error((tj && tj.error) || '获取种子文件失败');
+        torrentId = tj.magnet;
+      }
+      if (ac.signal.aborted) throw new DOMException('aborted', 'AbortError');
+      fpname.textContent = '> 正在连接 WebRTC 对端，等待种子信息 …';
+      const client = new window.WebTorrent();
+      wtClient = client;
+      client.on('error', (e) => { console.error('webtorrent client error', e); });
+      const torrent = client.add(torrentId, { announce: ['wss://tracker.openwebtorrent.com', 'wss://tracker.btorrent.xyz', 'wss://tracker.webtorrent.dev'] });
+      torrent.on('warning', () => {});
+      await new Promise((resolve, reject) => {
+        let metaTimer = null;
+        const cleanupWait = () => {
+          clearInterval(metaTimer);
+          torrent.removeListener('metadata', onMeta);
+          torrent.removeListener('error', onErr);
+          ac.signal.removeEventListener('abort', onAbort);
+        };
+        const onMeta = () => { cleanupWait(); resolve(); };
+        const onErr = (e) => { cleanupWait(); reject(new Error((e && e.message) || '种子加载失败')); };
+        const onAbort = () => { cleanupWait(); reject(new DOMException('aborted', 'AbortError')); };
+        torrent.once('metadata', onMeta);
+        torrent.once('error', onErr);
+        ac.signal.addEventListener('abort', onAbort, { once: true });
+        metaTimer = setInterval(() => {
+          fpname.textContent = '> 正在等待 WebRTC 对端（当前连接 ' + torrent.numPeers + ' 个）… 普通种子可能没有 WebRTC 做种，等不到就取消，改用解析服务';
+        }, 1000);
+      });
+      if (ac.signal.aborted) throw new DOMException('aborted', 'AbortError');
+      const files = torrent.files || [];
+      if (!files.length) throw new Error('种子里没有文件');
+      let chosen = 0;
+      if (files.length > 1) {
+        const list = files.map((f, i) => ({ id: String(i), name: f.name, size: f.length })).sort((a, b) => b.size - a.size);
+        fpname.textContent = '> 种子解析成功，请选择要下载的文件（在下方列表里选）';
+        const picked = await pickTorrentFile(list, ac.signal);
+        chosen = Number(picked);
+        files.forEach((f, i) => { if (i !== chosen) { try { f.deselect(); } catch (e) {} } });
+        try { files[chosen].select(); } catch (e) {}
+      }
+      const file = files[chosen];
+      const rawName = String(file.name || '');
+      const segs = rawName.split('/');
+      const fileName = (customName || segs[segs.length - 1] || 'file').trim() || 'file';
+      const total = Number(file.length) || 0;
+      if (total > 1024 * 1024 * 1024) throw new Error('文件超过 1GB 上限，本机下载也存不下');
+      if (total > 300 * 1024 * 1024 && !confirm('这个文件有 ' + fmtSize(total) + '，浏览器下载会占用较多内存，可能失败，确定继续？')) throw new DOMException('aborted', 'AbortError');
+      while (true) {
+        if (ac.signal.aborted) throw new DOMException('aborted', 'AbortError');
+        const got = Math.min(Number(file.downloaded) || 0, total);
+        const pct = total > 0 ? Math.min(100, Math.floor(got / total * 100)) : 0;
+        fpfill.style.width = pct + '%';
+        fpname.textContent = '> 本机下载 ' + fileName + ' … ' + fmtSize(got) + ' / ' + fmtSize(total) + '（' + pct + '%）· 对端 ' + torrent.numPeers + ' · ' + fmtSize(torrent.downloadSpeed || 0) + '/s';
+        if (total > 0 && got >= total) break;
+        await sleepAbort(500, ac.signal);
+      }
+      fpname.textContent = '> 本机下载完成，正在整理文件 …';
+      const blob = await new Promise((resolve, reject) => {
+        try { file.getBlob((err, b) => (err ? reject(err) : resolve(b))); } catch (e) { reject(e); }
+      });
+      stopClient();
+      if (ac.signal.aborted) throw new DOMException('aborted', 'AbortError');
+      const ur = await fetch('/upload-url', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: fileName, type: blob.type || '', size: blob.size }), signal: ac.signal });
+      let uj = null;
+      try { uj = await ur.json(); } catch (e) {}
+      if (!ur.ok || !uj) throw new Error((uj && uj.error) || '申请上传地址失败');
+      uploadId = uj.id;
+      fpname.textContent = '> 正在上传到网盘 ' + fileName + '（' + fmtSize(blob.size) + '）…';
+      fpfill.style.width = '0%';
+      xhr = new XMLHttpRequest();
+      await new Promise((resolve, reject) => {
+        xhr.open('PUT', uj.url);
+        xhr.upload.onprogress = (e) => {
+          if (e.lengthComputable) {
+            const pct = Math.round(e.loaded / e.total * 100);
+            fpfill.style.width = pct + '%';
+            fpname.textContent = '> 正在上传到网盘 ' + fileName + ' … ' + fmtSize(e.loaded) + ' / ' + fmtSize(e.total) + '（' + pct + '%）';
+          }
+        };
+        xhr.onload = () => { if (xhr.status >= 200 && xhr.status < 300) resolve(); else reject(new Error('上传到网盘失败（' + xhr.status + '）')); };
+        xhr.onerror = () => reject(new Error('上传到网盘失败，检查网络后重试'));
+        xhr.onabort = () => reject(new DOMException('aborted', 'AbortError'));
+        xhr.send(blob);
+      });
+      xhr = null;
+      const cr = await fetch('/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: uploadId, name: fileName, type: blob.type || '', size: blob.size }), signal: ac.signal });
+      let cj = null;
+      if (!cr.ok) { try { cj = await cr.json(); } catch (e) {} throw new Error((cj && cj.error) || '保存文件信息失败'); }
+      uploadId = null;
+      fpfill.style.width = '100%';
+      fpname.textContent = '> 转存完成 ' + fileName + '（' + fmtSize(blob.size) + '），正在刷新列表…';
+      showToast('[OK] 转存成功：' + fileName);
+      cleanup();
+      setTimeout(() => location.reload(), 600);
+    } catch (e) {
+      hideTFiles();
+      if (uploadId) {
+        try { fetch('/abort-upload', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: uploadId }) }); } catch (err) {}
+      }
+      cleanup();
+      fprogress.style.display = 'none';
+      if (e && (e.name === 'AbortError' || ac.signal.aborted)) showToast('[OK] 已取消下载');
+      else showToast('[ERROR] ' + (e && e.message ? e.message : '本机下载失败'));
     }
   }
   function togglePw(id) {
@@ -1267,6 +1431,43 @@ async function handleSetDebrid(req: Request): Promise<Response> {
   }
 }
 
+// 纯浏览器 WebTorrent 下载种子链接时，浏览器跨域拿不到 .torrent 文件，由服务器代取（限 5MB、防 SSRF），
+// 解析成 magnet 链接再交给浏览器（浏览器端 WebTorrent 只认 magnet 字符串或 Buffer，直接给 Uint8Array 解析不了）
+async function handleTorrentFile(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { url?: string };
+  const raw = (body.url ?? "").trim();
+  if (!raw) return Response.json({ error: "缺少种子链接" }, { status: 400 });
+  try {
+    await assertUrlAllowed(raw, ALLOW_PRIVATE_FETCH);
+    const t = await downloadTorrentFile(raw);
+    let parsed: { infoHash?: string; name?: string; announce?: string | string[] };
+    try {
+      parsed = parseTorrent(Buffer.from(t.bytes));
+    } catch {
+      return Response.json({ error: "种子文件解析失败（文件可能损坏）" }, { status: 400 });
+    }
+    if (!parsed?.infoHash) return Response.json({ error: "种子文件里没有 infoHash" }, { status: 400 });
+    const announces = Array.isArray(parsed.announce) ? parsed.announce : parsed.announce ? [parsed.announce] : [];
+    const parts = ["magnet:?xt=urn:btih:" + parsed.infoHash];
+    if (parsed.name) parts.push("dn=" + encodeURIComponent(parsed.name));
+    for (const a of announces) parts.push("tr=" + encodeURIComponent(a));
+    return Response.json({ magnet: parts.join("&"), name: parsed.name || t.name, infoHash: parsed.infoHash });
+  } catch (e) {
+    return Response.json({ error: e instanceof RemoteError ? e.message : "获取种子文件失败" }, { status: 400 });
+  }
+}
+
+// 浏览器本机下载/上传中途取消：把已经传进桶但还没登记进数据库的半截文件删掉
+async function handleAbortUpload(req: Request): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as { id?: string };
+  const id = String(body.id ?? "").trim();
+  if (!/^[a-z0-9]{1,32}$/.test(id)) return Response.json({ error: "文件编号不对" }, { status: 400 });
+  const rows = (await dbQuery((conn) => conn`SELECT id FROM file_meta WHERE id = ${id}`)) as { id: string }[];
+  if (rows.length) return Response.json({ error: "文件已保存，不能清理" }, { status: 400 });
+  await s3.delete(id);
+  return Response.json({ ok: true });
+}
+
 // 数据库暂时连不上（多半是实例刚从休眠恢复、旧连接失效正在重连）时的提示页，比干等 60 秒 504 强
 function renderDbUnavailablePage(): Response {
   const html = `<!DOCTYPE html>
@@ -1628,6 +1829,8 @@ Bun.serve({
       if (req.method === "GET" && url.pathname === "/debrid/status") return (await isAuthed(req)) ? await handleDebridStatus(url) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname === "/debrid/select") return (await isAuthed(req)) ? await handleDebridSelect(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname === "/debrid/fetch") return (await isAuthed(req)) ? await handleDebridFetch(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "POST" && url.pathname === "/torrent-file") return (await isAuthed(req)) ? await handleTorrentFile(req) : Response.json({ error: "需要先登录" }, { status: 401 });
+      if (req.method === "POST" && url.pathname === "/abort-upload") return (await isAuthed(req)) ? await handleAbortUpload(req) : Response.json({ error: "需要先登录" }, { status: 401 });
       if (req.method === "POST" && url.pathname.startsWith("/set-file-password/")) return await handleSetFilePassword(url.pathname.slice(19), req);
       if (req.method === "POST" && url.pathname.startsWith("/unlock/")) return await handleUnlock(url.pathname.slice(8), req);
       if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, false);

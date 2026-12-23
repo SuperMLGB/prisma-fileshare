@@ -16,6 +16,8 @@ import epubJs from "../node_modules/epubjs/dist/epub.min.js" with { type: "text"
 import heicJs from "../node_modules/heic2any/dist/heic2any.min.js" with { type: "text" };
 // @ts-ignore
 import utifJs from "../node_modules/utif/UTIF.js" with { type: "text" };
+// @ts-ignore
+import webtorrentJs from "../node_modules/webtorrent/webtorrent.min.js" with { type: "text" };
 
 export const PREVIEW_LIBS: Record<string, string> = {
   "jszip.js": jszipJs as unknown as string,
@@ -26,6 +28,7 @@ export const PREVIEW_LIBS: Record<string, string> = {
   "epub.js": epubJs as unknown as string,
   "heic2any.js": heicJs as unknown as string,
   "utif.js": utifJs as unknown as string,
+  "webtorrent.js": webtorrentJs as unknown as string,
 };
 
 const EXT_KIND: Record<string, string> = {};

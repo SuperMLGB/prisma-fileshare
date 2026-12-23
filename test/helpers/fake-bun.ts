@@ -65,6 +65,10 @@ function fakeSql() {
       const f = state.files.get(values[0]);
       return f ? [f] : [];
     }
+    if (text.startsWith("SELECT id FROM file_meta WHERE id")) {
+      const f = state.files.get(values[0]);
+      return f ? [{ id: f.id }] : [];
+    }
     if (text.startsWith("DELETE FROM file_meta")) {
       state.dbDeleted.push(values[0]);
       state.files.delete(values[0]);

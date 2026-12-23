@@ -40,7 +40,7 @@ const remoteServer = Bun.serve({
     }
     if (u.pathname === "/debrid-single") return new Response("SINGLE-DATA", { headers: { "content-type": "application/octet-stream" } });
     if (u.pathname === "/debrid-small") return new Response("SMALL", { headers: { "content-type": "text/plain" } });
-    if (u.pathname === "/test.torrent") return new Response("d8:announce4:teste", { headers: { "content-type": "application/x-bittorrent" } });
+    if (u.pathname === "/test.torrent") return new Response("d8:announce19:http://tracker.test4:infod6:lengthi5e4:name9:hello.txt12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee", { headers: { "content-type": "application/x-bittorrent" } });
     if (u.pathname === "/fake.torrent") return new Response("<html>not a torrent</html>", { headers: { "content-type": "text/html" } });
     return new Response("nope", { status: 404 });
   },
@@ -484,6 +484,53 @@ async function postJson(path: string, body: unknown, opts: { cookie?: boolean } 
     body: JSON.stringify(body),
   });
 }
+
+await test("本机浏览器下载（WebTorrent）：入口、引擎脚本、种子代取、取消上传清理", async () => {
+  const html = await (await fetch(base() + "/", { headers: authed() })).text();
+  check(html.includes('id="local-btn"'), "首页应有「本机下载」按钮");
+  check(html.includes("async function localFetch()"), "应有前端 localFetch 函数");
+  check(html.includes("loadWebTorrent"), "应动态加载 WebTorrent 引擎");
+
+  const lib = await fetch(base() + "/preview-lib/webtorrent.js");
+  check(lib.status === 200, "WebTorrent 引擎脚本应 200，实际 " + lib.status);
+  const libText = await lib.text();
+  check(libText.includes("WebTorrent") && libText.length > 100000, "引擎脚本内容不对，长度 " + libText.length);
+
+  // 未登录不能调用
+  const noAuth = await postJson("/torrent-file", { url: remoteBase + "/test.torrent" }, { cookie: false });
+  check(noAuth.status === 401, "未登录 /torrent-file 应 401，实际 " + noAuth.status);
+  const noAuthAbort = await postJson("/abort-upload", { id: "abc" }, { cookie: false });
+  check(noAuthAbort.status === 401, "未登录 /abort-upload 应 401，实际 " + noAuthAbort.status);
+
+  // 种子链接由服务器代取并解析成 magnet（绕开浏览器跨域，浏览器端 WebTorrent 只认 magnet）
+  const tf = await postJson("/torrent-file", { url: remoteBase + "/test.torrent" });
+  check(tf.status === 200, "代取种子应 200，实际 " + tf.status);
+  const tfj = await tf.json();
+  check(tfj.infoHash === "437508178ef8f5a1abf3d9a5f3fd797f28a4d86e", "infoHash 不对: " + JSON.stringify(tfj));
+  check(String(tfj.magnet).startsWith("magnet:?xt=urn:btih:" + tfj.infoHash) && tfj.magnet.includes("dn=hello.txt"), "magnet 不对: " + tfj.magnet);
+  check(tfj.name === "hello.txt", "种子名不对: " + tfj.name);
+  const tfBad = await postJson("/torrent-file", { url: remoteBase + "/fake.torrent" });
+  check(tfBad.status === 400, "不是种子的链接应 400，实际 " + tfBad.status);
+
+  // 上传中途取消：删掉桶里半截对象，不入库
+  const ur = await (await postJson("/upload-url", { name: "abort-test.bin", type: "application/octet-stream", size: 5 })).json();
+  const put = await fetch(ur.url, { method: "PUT", body: new Uint8Array([1, 2, 3, 4, 5]) });
+  check(put.ok, "假桶 PUT 应成功");
+  check(state.bucket.has(ur.id), "桶里应有半截对象");
+  const ab = await postJson("/abort-upload", { id: ur.id });
+  check(ab.status === 200, "取消上传清理应 200，实际 " + ab.status);
+  check(!state.bucket.has(ur.id), "桶里半截对象应被删除");
+  check(!state.files.has(ur.id), "不应写入数据库");
+
+  // 已完成入库的文件不允许被清理接口删掉
+  const ur2 = await (await postJson("/upload-url", { name: "keep-test.bin", type: "application/octet-stream", size: 3 })).json();
+  await fetch(ur2.url, { method: "PUT", body: new Uint8Array([1, 2, 3]) });
+  const comp = await postJson("/complete", { id: ur2.id, name: "keep-test.bin", type: "application/octet-stream", size: 3 });
+  check(comp.status === 200, "complete 应 200");
+  const ab2 = await postJson("/abort-upload", { id: ur2.id });
+  check(ab2.status === 400, "已入库文件不应被清理，实际 " + ab2.status);
+  check(state.bucket.has(ur2.id), "已入库文件对象应保留");
+});
 
 await test("解析服务未配置：磁力被拒、/debrid/add 提示先配置、未登录 401", async () => {
   const r1 = await postFetch("magnet:?xt=urn:btih:SINGLE");

@@ -22,8 +22,10 @@
     "jszip": "^3.10.2",
     "mammoth": "^1.13.1",
     "marked": "^18.4.1",
+    "parse-torrent": "9.1.5",
     "pg": "^8.22.0",
     "utif": "^3.1.0",
+    "webtorrent": "1.9.7",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {
